@@ -64,6 +64,7 @@ The full list of appliances is in
 | SFP cages / 10G ports | not tested (Task 7) |
 | Real link state and media on `octepN` | not yet (media is fixed, status always active) |
 | Status page `xgs_octep_status.php` | working: banners, flow indicators, pcap, iperf (Task 10; under test) |
+| LAN bridge page `xgs_lan_bridge.php` | working for clients on the first ticked port: bridge, address, DHCP server and firewall rule, also after a reboot (1.03-alpha; under test) |
 
 ## Vulnerabilities
 
@@ -267,7 +268,7 @@ Run as root on the firewall, from this directory:
 
 This installs `xgs_octep.ko` into `/boot/modules`, loads it, adds the loader
 tunables below to `/boot/loader.conf.local`, installs the `rc.d` hook, and
-copies the status page.
+copies the status page, the Updates page and the LAN bridge page.
 
 Update an installed module (upload the new file first, then):
 
@@ -298,6 +299,38 @@ ports_up=12 ifaces=12 tx=1`, with `tx_drop=0 rx_err=0`.
 unicast, broadcast and multicast frames). Use it to tell whether frames leave
 or arrive at the switch port.
 
+### LAN bridge: one LAN with DHCP on several ports
+
+pfSense serves DHCP only on an interface that has an address, so a client
+plugged into another NPU port gets no address. The LAN bridge page puts the
+ports you choose into one bridge; the bridge has the address and the DHCP
+server.
+
+1. Open `https://<firewall>/xgs_lan_bridge.php`.
+2. Tick the `octep` ports that go to clients. A port another interface
+   uses (the WAN, for example) is greyed out.
+3. Keep or change the bridge address (default `10.4.4.10/28`) and the DHCP
+   range (default `10.4.4.1` to `10.4.4.9`), and press **Apply**.
+
+It writes the bridge, its interface (`XGSLAN`), the DHCP server and one
+firewall rule into the pfSense configuration, so they are rebuilt at every
+start-up. **Remove the bridge** takes them out again. The management port
+and the WAN are not changed.
+
+For now only the first ticked port carries clients: plug the client, or the
+switch the clients are on, into that port. Do not cable two ticked ports to
+the same switch (a loop). Details and limits:
+[lan_bridge/README.md](lan_bridge/README.md).
+
+### Quick offload check
+
+    /bin/sh driver/offload-quick.sh 30 3
+
+Start iperf3 from a LAN client when it prints READY. It prints the host CPU
+and the packets per second through the NPU and through the host for each
+sample, then a verdict. It only reads counters. Today it reports the host
+path: flow offload is not working yet (see Status).
+
 ### NPU flow offload (on at boot)
 
 The firmware offload gate is turned on at boot by the driver (`hw.xgs_octep.offload`
@@ -321,18 +354,19 @@ the USB Ethernet adapter (not an `octepN` port):
 
 It asks for confirmation, then removes the module, the `xgs_octep_load` and
 `hw.xgs_octep.*` lines in `/boot/loader.conf.local` (a dated copy of the file
-is kept), the `rc.d` hook and the two GUI pages. `--yes` skips the question;
+is kept), the `rc.d` hook and the GUI pages. `--yes` skips the question;
 `--remove-all` also deletes the test logs and captures. Reboot afterwards.
 
 The pfSense configuration is not changed: any interface assigned to an
-`octepN` port will be missing after the reboot. Details:
+`octepN` port will be missing after the reboot. A LAN bridge made on the
+LAN bridge page is part of that configuration: remove it on the page first. Details:
 [uninstall_readme.md](uninstall_readme.md).
 
 The script is new and has not yet been run on an appliance. To remove the
 install by hand instead:
 
     /sbin/kldunload xgs_octep
-    /bin/rm /boot/modules/xgs_octep.ko /usr/local/etc/rc.d/xgs_octep /usr/local/etc/xgs_octep.path /usr/local/www/xgs_octep_status.php /usr/local/www/xgs_repo_update.php
+    /bin/rm /boot/modules/xgs_octep.ko /usr/local/etc/rc.d/xgs_octep /usr/local/etc/xgs_octep.path /usr/local/www/xgs_octep_status.php /usr/local/www/xgs_repo_update.php /usr/local/www/xgs_lan_bridge.php
 
 Then delete the `xgs_octep_load` and `hw.xgs_octep.*` lines from
 `/boot/loader.conf.local` and reboot. `kldunload` fails with `EBUSY` once the
@@ -364,6 +398,8 @@ Automation this way is untested.
 | `boot_loader/loader.conf.local` | loader settings used on the test box |
 | `startup_scripts/startup.sh` | optional per-interface option script (not tested) |
 | `npu-status-testing/xgs_octep_status.php` | status and testing page (offload banner, health, flow indicators, test and iperf buttons) |
+| `lan_bridge/xgs_lan_bridge.php` | LAN bridge page: chosen NPU ports in one bridge with an address and DHCP ([README](lan_bridge/README.md)) |
+| `driver/offload-quick.sh` | quick offload check: host CPU and packets per second by path, with a verdict (read-only) |
 | `vulnerabilities/`, `issues/vulnerabilities.md` | review findings and planned checks |
 
 ## Pre-Upload Test Record
@@ -400,6 +436,7 @@ install is tested on the XGS 2300 with pfSense CE 2.9.2 only.
 - Validate flow offload and acceleration (Task 6).
 - SFP cages and 10G ports (Task 7).
 - Real link polling and media on `octepN`.
+- LAN bridge: open the other member ports to clients (needs the driver to follow promiscuous mode), and spanning tree on the members.
 - Fix the status page.
 - Vulnerability review (Task 8).
 

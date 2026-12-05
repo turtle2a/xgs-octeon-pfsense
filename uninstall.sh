@@ -5,6 +5,8 @@
 #
 # Removes what install.sh put on the firewall. The pfSense configuration and
 # this project folder are not touched.
+# A LAN bridge made on the XGS LAN bridge page is part of the pfSense
+# configuration: remove it on that page first ("Remove the bridge").
 set -u
 
 LC=/boot/loader.conf.local
@@ -12,7 +14,8 @@ KO=/boot/modules/xgs_octep.ko
 FILES="/usr/local/etc/rc.d/xgs_octep
 /usr/local/etc/xgs_octep.path
 /usr/local/www/xgs_octep_status.php
-/usr/local/www/xgs_repo_update.php"
+/usr/local/www/xgs_repo_update.php
+/usr/local/www/xgs_lan_bridge.php"
 LOGDIR=/var/tmp/xgs-tests
 PCAPDIR=/home/pcaps
 

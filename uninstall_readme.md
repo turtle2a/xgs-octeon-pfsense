@@ -13,6 +13,9 @@
   interface assigned to an `octepN` port will be missing at the next boot.
 - Use the serial console or the USB Ethernet adapter, not an `octepN` port.
 - Take a configuration backup (Diagnostics > Backup & Restore).
+- If you made a LAN bridge on the LAN bridge page, remove it there first
+  (**Remove the bridge**). It is part of the pfSense configuration, which
+  this script does not change.
 
 ## Run
 
@@ -41,6 +44,7 @@ Then reboot:
 | `/usr/local/etc/xgs_octep.path` | deleted |
 | `/usr/local/www/xgs_octep_status.php` | deleted |
 | `/usr/local/www/xgs_repo_update.php` | deleted |
+| `/usr/local/www/xgs_lan_bridge.php` | deleted (a bridge made with it stays in the pfSense configuration: remove it on the page first) |
 | running page captures | stopped |
 | `/var/tmp/xgs-tests`, `/home/pcaps` | deleted only with `--remove-all` |
 
