@@ -306,6 +306,12 @@ plugged into another NPU port gets no address. The LAN bridge page puts the
 ports you choose into one bridge; the bridge has the address and the DHCP
 server.
 
+`install.sh` installs the page. On an existing install run
+`/usr/local/bin/git pull` and `/bin/sh ./install.sh` in the project folder,
+or copy only the page:
+
+    /usr/bin/install -m 0644 lan_bridge/xgs_lan_bridge.php /usr/local/www/
+
 1. Open `https://<firewall>/xgs_lan_bridge.php`.
 2. Tick the `octep` ports that go to clients. A port another interface
    uses (the WAN, for example) is greyed out.
@@ -316,6 +322,11 @@ It writes the bridge, its interface (`XGSLAN`), the DHCP server and one
 firewall rule into the pfSense configuration, so they are rebuilt at every
 start-up. **Remove the bridge** takes them out again. The management port
 and the WAN are not changed.
+
+After Apply and after a reboot the ticked ports show in pfSense as
+interfaces `XGSLANP<n>` and the bridge as `XGSLAN`; there is nothing to set
+up in Interfaces > Assignments. Outbound NAT (in manual mode) and any
+further firewall rules are yours to add, as on any pfSense install.
 
 For now only the first ticked port carries clients: plug the client, or the
 switch the clients are on, into that port. Do not cable two ticked ports to

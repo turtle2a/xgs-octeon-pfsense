@@ -11,6 +11,30 @@ hardware port would need its own subnet. This page puts the NPU ports you
 choose into one bridge. The bridge has the address and the DHCP server, so a
 client on any of those ports gets an address from the same LAN.
 
+## Install
+
+The page comes with the project. On the firewall, as root:
+
+- New install: follow [Installation](../README.md#installation-in-order) in
+  the main README; `/bin/sh ./install.sh` copies the page with everything
+  else.
+- Existing install, from the project folder (a git clone):
+
+      /usr/local/bin/git pull
+      /bin/sh ./install.sh
+
+- Only the page, leaving the driver as it is:
+
+      /usr/bin/install -m 0644 lan_bridge/xgs_lan_bridge.php /usr/local/www/
+
+There is no menu entry: open it by its address,
+`https://<firewall>/xgs_lan_bridge.php`. The `admin` user can open it; for
+another user add the privilege "Interfaces: XGS LAN bridge" (System > User
+Manager).
+
+To remove it: **Remove the bridge** on the page first, then
+`/bin/rm /usr/local/www/xgs_lan_bridge.php`, or run `uninstall.sh`.
+
 ## Use
 
 1. Open `https://<firewall>/xgs_lan_bridge.php`.
@@ -22,6 +46,30 @@ client on any of those ports gets an address from the same LAN.
 
 **Remove the bridge**, or Apply with no port ticked, takes out what the page
 made and nothing else.
+
+## What to expect afterwards
+
+After Apply, and after every reboot, pfSense shows what the page made:
+
+- each ticked port as an interface `XGSLANP<n>` (for example `XGSLANP2` for
+  `octep2`), enabled, with no address;
+- the bridge under Interfaces > Bridges, and as the interface `XGSLAN` with
+  the address;
+- the same in the console menu and under Status > Interfaces.
+
+You do not need to set these up in Interfaces > Assignments: the page has
+done it. Leave the `XGSLANP<n>` interfaces as they are.
+
+Still yours to set up, as on any pfSense install:
+
+- **Outbound NAT.** Check Firewall > NAT > Outbound. In manual mode, add a
+  rule for the bridge's subnet (`10.4.4.0/28` by default) out of the WAN;
+  the page shows a reminder. Automatic mode is expected to cover the new
+  subnet by itself; the test box used manual mode, so that is not tested.
+- **Firewall rules.** The page adds one pass rule on `XGSLAN` so its
+  clients can reach anywhere. Add, tighten or remove rules on the `XGSLAN`
+  tab (Firewall > Rules) as you would for any LAN. The member interfaces
+  need no rules.
 
 ## What Apply writes
 
