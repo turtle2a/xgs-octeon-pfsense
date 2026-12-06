@@ -3,10 +3,11 @@
 #
 # 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
 #
-# Removes what install.sh put on the firewall. The pfSense configuration and
-# this project folder are not touched.
-# A LAN bridge made on the XGS LAN bridge page is part of the pfSense
-# configuration: remove it on that page first ("Remove the bridge").
+# Removes what install.sh put on the firewall, and takes the octepN ports out of
+# the pfSense configuration (the LAN bridge made on the XGS LAN bridge page,
+# optional interfaces on octepN ports, their DHCP servers and rules, and WAN or
+# LAN on an octepN port), so the firewall does not wait for them at the next boot. The configuration is copied
+# to /root first; --keep-config leaves it alone. This project folder is not touched.
 set -u
 
 LC=/boot/loader.conf.local
@@ -15,24 +16,28 @@ FILES="/usr/local/etc/rc.d/xgs_octep
 /usr/local/etc/xgs_octep.path
 /usr/local/www/xgs_octep_status.php
 /usr/local/www/xgs_repo_update.php
-/usr/local/www/xgs_lan_bridge.php"
+/usr/local/www/xgs_lan_bridge.php
+/usr/local/etc/xgs_lan_bridge.json"
 LOGDIR=/var/tmp/xgs-tests
 PCAPDIR=/home/pcaps
 
 YES=0
 ALL=0
+KEEPCFG=0
 
 usage()
 {
-	echo "usage: /bin/sh uninstall.sh [--yes] [--remove-all]"
+	echo "usage: /bin/sh uninstall.sh [--yes] [--remove-all] [--keep-config]"
 	echo "  --yes         do not ask for confirmation"
 	echo "  --remove-all  also delete the test logs (${LOGDIR}) and captures (${PCAPDIR})"
+	echo "  --keep-config do not take the octepN ports out of the pfSense configuration"
 }
 
 for a in "$@"; do
 	case "$a" in
 	--yes|-y) YES=1 ;;
 	--remove-all) ALL=1 ;;
+	--keep-config) KEEPCFG=1 ;;
 	--help|-h) usage; exit 0 ;;
 	*) echo "unknown option: $a"; usage; exit 2 ;;
 	esac
@@ -41,9 +46,11 @@ done
 [ "$(id -u)" -eq 0 ] || { echo "run as root"; exit 1; }
 
 echo "This removes the xgs_octep driver, its boot settings and its GUI pages."
-echo "The octepN ports disappear at the next boot. Any pfSense interface"
-echo "assigned to an octepN port will be missing until it is reassigned, so"
-echo "keep console or non-octep access to the firewall."
+echo "The octepN ports disappear at the next boot, so they are also taken out of"
+echo "the pfSense configuration: the LAN bridge of the bridge page and optional"
+echo "interfaces on octepN ports, with their DHCP servers and rules, and WAN or LAN"
+echo "if it is on an octepN port. A copy of the configuration is kept in /root."
+echo "Keep console or non-octep access to the firewall."
 if [ "${YES}" -ne 1 ]; then
 	printf "Continue? [y/N] "
 	read ans || ans=""
@@ -51,6 +58,24 @@ if [ "${YES}" -ne 1 ]; then
 	y|Y|yes|YES) ;;
 	*) echo "nothing removed"; exit 0 ;;
 	esac
+fi
+
+# The NPU ports go out of the pfSense configuration too, so the firewall does not wait for
+# them at the next start-up. Done first, while the pfSense tools are certain to be there.
+TOP=$(cd "$(dirname "$0")" && pwd)
+PHP=/usr/local/bin/php
+if [ "${KEEPCFG}" -eq 1 ]; then
+	echo "pfSense configuration left as it is (--keep-config)"
+elif [ ! -x "${PHP}" ] || [ ! -f "${TOP}/uninstall_config.php" ] || [ ! -f /etc/inc/config.inc ]; then
+	echo "WARNING: cannot clean the pfSense configuration (php or uninstall_config.php missing)."
+	echo "Unassign the octepN ports in Interfaces > Assignments before you restart."
+else
+	"${PHP}" -f "${TOP}/uninstall_config.php" octep
+	rc=$?
+	if [ "${rc}" -eq 1 ]; then
+		echo "WARNING: the pfSense configuration was not changed. Unassign the octepN ports in"
+		echo "Interfaces > Assignments before you restart."
+	fi
 fi
 
 for p in /var/run/xgs-pcap-*.pid; do
@@ -81,6 +106,10 @@ echo "${FILES}" | while read -r f; do
 	fi
 done
 
+if [ -f /etc/rc.custom_boot_early ] && grep -q 'XGS-BOOT-GUARD' /etc/rc.custom_boot_early; then
+	rm -f /etc/rc.custom_boot_early && echo "removed: /etc/rc.custom_boot_early (boot guard)"
+fi
+
 REBOOT=0
 if /sbin/kldstat -q -n xgs_octep 2>/dev/null; then
 	if /sbin/kldunload xgs_octep 2>/dev/null; then
@@ -105,7 +134,7 @@ else
 fi
 
 echo
-echo "Not removed: the pfSense configuration, packages (git, iperf3, Shellcmd)"
+echo "Not removed: packages (git, iperf3, Shellcmd)"
 echo "and this project folder. If a Shellcmd entry runs startup_scripts/startup.sh,"
 echo "delete it in the GUI (Services > Shellcmd)."
 if [ "${REBOOT}" -eq 1 ]; then

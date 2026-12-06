@@ -356,6 +356,10 @@ not validated yet (Task 6), so today all traffic still takes the host path. To
 opt out, set `hw.xgs_octep.offload="0"` in `/boot/loader.conf.local` (or
 `sysctl dev.xgs_octep.0.offload=0` at run time).
 
+## Boot guard
+
+pfSense stops at boot and asks for the interface assignment when an assigned interface is missing, and answering that drops the others. `install.sh` installs a small guard, `/etc/rc.custom_boot_early`, that makes an empty stand-in for an assigned `octepN` port that is not there (driver removed, drive started in another appliance), so pfSense boots normally and you set things up afterwards in the web interface. See [boot_guard/README.md](boot_guard/README.md).
+
 ## Uninstall
 
 Run as root on the firewall, from this directory, using the serial console or
@@ -368,10 +372,13 @@ It asks for confirmation, then removes the module, the `xgs_octep_load` and
 is kept), the `rc.d` hook and the GUI pages. `--yes` skips the question;
 `--remove-all` also deletes the test logs and captures. Reboot afterwards.
 
-The pfSense configuration is not changed: any interface assigned to an
-`octepN` port will be missing after the reboot. A LAN bridge made on the
-LAN bridge page is part of that configuration: remove it on the page first. Details:
-[uninstall_readme.md](uninstall_readme.md).
+The `octepN` ports are also taken out of the pfSense configuration (the LAN
+bridge of the bridge page, optional interfaces on `octepN` ports, their DHCP
+servers and rules), after a copy of it is saved in `/root`, so the firewall
+does not wait for them at the next boot. WAN or LAN on an `octepN` port is
+taken out too, as long as an interface on another port is left to start with;
+the firewall then has no WAN until you assign one. `--keep-config` leaves the
+configuration alone. Details: [uninstall_readme.md](uninstall_readme.md).
 
 The script is new and has not yet been run on an appliance. To remove the
 install by hand instead:

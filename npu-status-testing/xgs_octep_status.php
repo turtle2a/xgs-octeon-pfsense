@@ -27,7 +27,7 @@ function xgs_run($cmd, &$rc = null) {
 function xgs_repo() {
 	$p = is_readable(XGS_PATHFILE) ? trim((string)file_get_contents(XGS_PATHFILE)) : "";
 	if ($p === "" || !is_dir($p . "/driver")) {
-		$p = "/home/xgs-octeon-pfsense-ce";
+		$p = "/home/xgs-octeon-pfsense";
 	}
 	return $p;
 }

@@ -102,6 +102,12 @@ are never offered and never changed.
   the bridge that port's address (and sets it again at each start-up). The
   other ticked ports are in the bridge but drop traffic addressed to it,
   until the driver can open them.
+- The page keeps the last applied settings in
+  `/usr/local/etc/xgs_lan_bridge.json`. The console menu's Assign Interfaces
+  (option 1) drops every interface it is not told about, the bridge with
+  them. Open the page afterwards: it shows the earlier settings filled in,
+  and Apply makes the bridge again. To change only an address from the
+  console use option 2.
 - Tick only ports that go to clients. Two ticked ports cabled to the same
   switch make a loop, and the page does not switch spanning tree on.
 - A ticked port cabled to another network joins that network to the bridge,

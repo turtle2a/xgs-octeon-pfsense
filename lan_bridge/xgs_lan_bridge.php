@@ -24,6 +24,7 @@ const XLB_BR_DESCR = "XGSLAN";			/* the bridge's interface name in pfSense */
 const XLB_MEMBER_DESCR = "XGSLANP";		/* + port number: a member port */
 const XLB_MARK = "XGS LAN bridge";		/* description of the bridge, rule and tunables made here */
 const XLB_BACKUP_DIR = "/root";
+const XLB_SAVED = "/usr/local/etc/xgs_lan_bridge.json";	/* the last applied settings */
 const XLB_BACKUP_KEEP = 5;
 const XLB_DEF_ADDR = "10.4.4.10";
 const XLB_DEF_PREFIX = 28;
@@ -406,6 +407,7 @@ function xlb_apply($ports, $addr, $prefix, $from, $to, $dhcp, &$msg) {
 		xlb_run("/sbin/ifconfig " . escapeshellarg($brif) . " ether " . escapeshellarg($mac));
 	}
 	xlb_reload_services();
+	xlb_saved_write($ports, $addr, $prefix, $from, $to, $dhcp);
 
 	$msg = sprintf(gettext("%s made of %s, address %s/%d%s. Clients must be on %s, or on a switch plugged into it. The configuration before the change is in %s."),
 	    $brif, implode(" ", $ports), $addr, $prefix,
@@ -413,9 +415,37 @@ function xlb_apply($ports, $addr, $prefix, $from, $to, $dhcp, &$msg) {
 	return true;
 }
 
+/*
+ * The last applied settings are kept outside the pfSense configuration: the console menu's
+ * "Assign Interfaces" drops every interface it is not told about, the bridge with them.
+ */
+function xlb_saved_write($ports, $addr, $prefix, $from, $to, $dhcp) {
+	$data = array("ports" => array_values($ports), "addr" => $addr, "prefix" => (int)$prefix,
+	    "from" => $from, "to" => $to, "dhcp" => (bool)$dhcp);
+	@file_put_contents(XLB_SAVED, json_encode($data) . "\n");
+	@chmod(XLB_SAVED, 0600);
+}
+
+function xlb_saved_read() {
+	if (!is_readable(XLB_SAVED)) {
+		return null;
+	}
+	$d = json_decode((string)file_get_contents(XLB_SAVED), true);
+	if (!is_array($d) || !isset($d["ports"], $d["addr"], $d["prefix"]) || !is_array($d["ports"]) ||
+	    !is_ipaddrv4((string)$d["addr"])) {
+		return null;
+	}
+	return $d;
+}
+
 function xlb_remove(&$msg) {
 	$st = xlb_state();
 	if ($st["brkey"] === "" && count($st["members"]) === 0) {
+		if (is_file(XLB_SAVED)) {
+			@unlink(XLB_SAVED);
+			$msg = gettext("There is no LAN bridge in the configuration; the kept settings of the earlier one are discarded.");
+			return false;
+		}
 		$msg = gettext("There is no LAN bridge from this page; nothing was changed.");
 		return false;
 	}
@@ -428,6 +458,7 @@ function xlb_remove(&$msg) {
 	write_config(XLB_MARK . ": removed");
 	xlb_destroy($st["brif"]);
 	xlb_reload_services();
+	@unlink(XLB_SAVED);
 	$msg = sprintf(gettext("The LAN bridge is removed. The configuration before the change is in %s."), $backup);
 	return true;
 }
@@ -453,6 +484,24 @@ if ($st["brkey"] !== "") {
 		$f_from = (string)$d["range"]["from"];
 		$f_to = (string)$d["range"]["to"];
 	}
+}
+
+/* the bridge was made here once and is gone from the configuration: offer its settings again */
+$lost = false;
+if ($st["brkey"] === "" && $_SERVER["REQUEST_METHOD"] !== "POST" && ($sv = xlb_saved_read()) !== null) {
+	$lost = true;
+	$f_ports = array();
+	foreach ($sv["ports"] as $p) {
+		$p = (string)$p;
+		if (in_array($p, $all, true) && !isset($taken[$p])) {
+			$f_ports[] = $p;
+		}
+	}
+	$f_addr = (string)$sv["addr"];
+	$f_prefix = (int)$sv["prefix"];
+	$f_from = (string)($sv["from"] ?? XLB_DEF_FROM);
+	$f_to = (string)($sv["to"] ?? XLB_DEF_TO);
+	$f_dhcp = !empty($sv["dhcp"]);
 }
 
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
@@ -509,6 +558,12 @@ include("head.inc");
 <div class="alert alert-warning">
 	<?=gettext("For now only the first ticked port carries clients: plug the client, or the switch the clients are on, into that port. The other ticked ports are in the bridge but drop traffic addressed to it, until the driver can open them (planned with the acceleration driver).")?>
 </div>
+
+<?php if ($lost): ?>
+<div class="alert alert-warning">
+	<?=gettext("The LAN bridge made here earlier is no longer in the pfSense configuration. The console menu's Assign Interfaces does that: it drops every interface it is not told about. The earlier settings are filled in below: press Apply to make the bridge again.")?>
+</div>
+<?php endif; ?>
 
 <?php if ($st["brkey"] !== "" && $natmode !== "automatic" && $natmode !== "hybrid"): ?>
 <div class="alert alert-warning"><?=gettext("Outbound NAT is not in automatic mode: add an outbound NAT rule for the bridge's subnet yourself (Firewall > NAT > Outbound).")?></div>

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //
 // 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
-// Standalone update page for this xgs-octeon-pfsense-ce checkout: shows the release
+// Standalone update page for this xgs-octeon-pfsense checkout: shows the release
 // indicator and license, and runs repo-update.sh (git fetch/merge --ff-only, then
 // install.sh only if install-relevant files changed) on button press.
 
@@ -26,7 +26,7 @@ function xgs_run($cmd, &$rc = null) {
 function xgs_repo() {
 	$p = is_readable(XGS_PATHFILE) ? trim((string)file_get_contents(XGS_PATHFILE)) : "";
 	if ($p === "" || !is_dir($p . "/driver")) {
-		$p = "/home/xgs-octeon-pfsense-ce";
+		$p = "/home/xgs-octeon-pfsense";
 	}
 	return $p;
 }

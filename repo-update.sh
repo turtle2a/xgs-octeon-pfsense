@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
-# Updates this xgs-octeon-pfsense-ce checkout from GitHub (fast-forward only), reports what
+# Updates this xgs-octeon-pfsense checkout from GitHub (fast-forward only), reports what
 # changed, download speed and whether a reboot is recommended, and reruns ./install.sh only
 # if install-relevant files changed in the pulled commits.
 #   repo-update.sh           pull + install if required
@@ -65,7 +65,17 @@ if [ "$behind" -eq 0 ]; then
 	exit 0
 fi
 
-"$GIT" merge --ff-only '@{u}'
+if ! merge_log=$("$GIT" merge --ff-only '@{u}' 2>&1); then
+	echo "$merge_log"
+	echo "xgs-repo-update: UPDATE BLOCKED - files in $TOP differ from the published project,"
+	echo "xgs-repo-update: and git will not overwrite them. Changed or added by hand:"
+	"$GIT" status --short | sed 's/^/  /'
+	echo "xgs-repo-update: to set them aside (they are kept, see 'git stash list') and update:"
+	echo "  cd $TOP"
+	echo "  $GIT stash push -u -m before-update"
+	echo "  /bin/sh ./repo-update.sh"
+	exit 1
+fi
 after=$("$GIT" rev-parse HEAD)
 after_ver=$(ver)
 echo "xgs-repo-update: pulled $before_ver -> $after_ver ($behind commit(s))"
