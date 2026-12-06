@@ -10,6 +10,7 @@ Newest entries first. Release-level changes only; development detail lives elsew
 - Boot guard (`boot_guard/`, installed as `/etc/rc.custom_boot_early`): an assigned NPU port that is missing no longer stops the boot at the interface assignment prompt. Tested on an XGS 2300: installed, removed by the uninstall, installed again, and normal boots with every port present are unchanged; a boot with a port missing is not yet tested.
 - LAN bridge page: keeps the last applied settings and offers them again when the bridge has been dropped from the configuration (the console menu's Assign Interfaces does that). Not yet tested on an appliance.
 - `repo-update.sh` says plainly when files changed by hand block an update, and how to set them aside.
+- Updates page: new **Force update** button (`repo-update.sh --force`). When an update is blocked because files in the project folder were changed or added by hand, it sets them aside (git stash, nothing is deleted), then pulls and installs. Not yet tested on an appliance.
 
 ## 1.03-alpha
 
