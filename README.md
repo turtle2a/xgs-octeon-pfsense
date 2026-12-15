@@ -68,15 +68,15 @@ The full list of appliances is in
 
 ### Flow offload and pf
 
-pf does not see a connection's packets while the NPU forwards it, so with pf's normal state tracking it rejects them as out of sequence when the connection returns to the host or closes (`pfctl -si` counts them as state-mismatch). Only relevant if you turn flow offload on.
+pf does not see a connection's packets while the NPU forwards it, so with pf's normal state tracking it rejects them as out of sequence when the connection returns to the host or closes (`pfctl -si` counts them as state-mismatch). This only concerns flows that have been handed to the NPU.
 
-The flow offload results in this repository were taken with these lines in `/boot/loader.conf.local`. Use the same three to get the same behaviour:
+**The default install has flow offload enabled.** `install.sh` writes these three lines to `/boot/loader.conf.local`, and they are the settings the flow offload results in this repository were taken with:
 
     hw.xgs_octep.ft="1"
     hw.xgs_octep.ft_delay_ms="100"
     hw.xgs_octep.ft_pf_sloppy="1"
 
-`install.sh` adds them for you (it copies the file first; `install.sh --no-flow` leaves them out, and a line that is already there is not changed). They take effect at the next boot. Until then `sysctl dev.xgs_octep.0.ft_add=1` answers "Operation not permitted", which means `hw.xgs_octep.ft` is 0; to turn the three on without a reboot:
+The install copies the file first and does not change a line that is already there; `install.sh --no-flow` leaves the three out. They take effect at the next boot. Until then `sysctl dev.xgs_octep.0.ft_add=1` answers "Operation not permitted", which means `hw.xgs_octep.ft` is 0; to turn the three on without a reboot:
 
     sysctl hw.xgs_octep.ft=1 hw.xgs_octep.ft_delay_ms=100 hw.xgs_octep.ft_pf_sloppy=1
 
