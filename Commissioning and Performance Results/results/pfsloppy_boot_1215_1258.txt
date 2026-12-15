@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# hw.xgs_octep.ft_pf_sloppy set in /boot/loader.conf.local, 15 Dec, pf build, full rate.
+# After a restart. pf's TCP rules strict. Runs 11 and 12.
+
+== after the restart
+$ grep ft_pf_sloppy /boot/loader.conf.local
+hw.xgs_octep.ft_pf_sloppy="1"
+$ sysctl hw.xgs_octep.ft_pf_sloppy
+hw.xgs_octep.ft_pf_sloppy: 1
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== run 11 (second hand-over of this boot)
+flowtrace 20261215-125849: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+3  7897617  3529524  4366699  4367002  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  8059104  3688658  4370706  4369355
+   ... wire_to_wire +162,000 every second ...
+20  10679826  6309293  4370794  4369441
+xgs_octep0: ft: pf: 2 state(s) marked sloppy
+xgs_octep0: ft: staged: orig direction attached, reply in 100 ms
+xgs_octep0: ft: stage 2: reply direction attached, rc 0
+  verdict: PASS (NPU sustained to end)
+  npu: +2779769 wire-to-wire after add; flat 0s from +0s
+  verify mismatches: 0  flow-create failures: 0
+
+== client side, run 11 (iperf3 -t 50)
+[  5]   0.00-1.00   sec  92.1 MBytes   773 Mbits/sec    0   3.23 MBytes
+[  5]   3.00-4.00   sec  85.0 MBytes   713 Mbits/sec    0   3.39 MBytes
+[  5]   6.00-7.00   sec  90.0 MBytes   755 Mbits/sec  1842   3.39 MBytes
+[  5]   7.00-8.00   sec   112 MBytes   944 Mbits/sec    0   3.39 MBytes
+   ... 0 retransmits in every other second ...
+[  5]  49.00-50.00  sec   112 MBytes   944 Mbits/sec    0   3.39 MBytes
+[  5]   0.00-50.00  sec  5.25 GBytes   903 Mbits/sec  1842             sender
+[  5]   0.00-50.00  sec  5.25 GBytes   902 Mbits/sec                  receiver
+
+== run 12
+flowtrace 20261215-130427: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+3  15671835  10518127  5152477  5151591  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  15854198  10692003  5162450  5160078
+20  18487622  13325357  5162520  5160147
+xgs_octep0: ft: pf: 2 state(s) marked sloppy
+  verdict: PASS (NPU sustained to end)
+  npu: +2807230 wire-to-wire after add; flat 0s from +0s
+  verify mismatches: 0  flow-create failures: 0
+
+== client side, run 12
+[  5]   0.00-50.00  sec  5.29 GBytes   908 Mbits/sec   36             sender
+[  5]   0.00-50.00  sec  5.28 GBytes   908 Mbits/sec                  receiver
+
+== status page, highest estimate in run 12 (after the estimate was corrected)
+Offloaded (NPU wire-to-wire)   max pkts/s 165764   max est. Mbit/s 1038
+Not offloaded (host path)      max pkts/s 128214   max est. Mbit/s 803
+
+# state-mismatch was not read after runs 11 and 12 closed.

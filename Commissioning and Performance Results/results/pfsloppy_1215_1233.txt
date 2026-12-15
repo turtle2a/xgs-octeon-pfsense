@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# pf and an offloaded connection, 15 Dec, build with hw.xgs_octep.ft_pf_sloppy, full rate.
+# First hand-over after start-up. pf's TCP rules strict (no sloppy rule, no floating rule).
+
+== before
+$ pfctl -sr | grep 'proto tcp' | grep octep6
+pass in quick on octep6 inet proto tcp from <LAN__NETWORK> to any flags S/SA keep state (if-bound)
+$ sysctl hw.xgs_octep.ft_pf_sloppy=1
+hw.xgs_octep.ft_pf_sloppy: 0 -> 1
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== run 9
+flowtrace 20261215-123324: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+3  331326  1206  328490  330061  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  490438  151572  339090  338807
+   ... wire_to_wire +162,000 every second ...
+20  3104968  2765944  339248  338963
+xgs_octep0: ft: pf: 2 state(s) marked sloppy
+xgs_octep0: ft: staged: orig direction attached, reply in 100 ms
+xgs_octep0: ft: stage 2: reply direction attached, rc 0
+  verdict: PASS (NPU sustained to end)
+  npu: +2764738 wire-to-wire after add; flat 0s from +0s
+
+== pf's states during the run: the data connection's two are sloppy, the control connection's are not
+$ pfctl -ss -vv | grep -A 3 ':5201'
+octep6 tcp 198.51.100.1:5201 <- 192.0.2.4:35457       ESTABLISHED:ESTABLISHED
+   age 00:00:33, 9:9 pkts, rule 97
+octep1 tcp 198.51.100.9:35967 (192.0.2.4:35457) -> 198.51.100.1:5201       ESTABLISHED:ESTABLISHED
+   age 00:00:33, 9:9 pkts, rule 85, allow-opts
+octep6 tcp 198.51.100.1:5201 <- 192.0.2.4:46529       ESTABLISHED:ESTABLISHED
+   age 00:00:32, 163675:173573 pkts, rule 97, sloppy
+octep1 tcp 198.51.100.9:43713 (192.0.2.4:46529) -> 198.51.100.1:5201       ESTABLISHED:ESTABLISHED
+   age 00:00:32, 163675:173573 pkts, rule 85, allow-opts, sloppy
+
+== client side (iperf3 -t 50), left to finish by itself
+[  5]   4.00-5.00   sec  42.5 MBytes   357 Mbits/sec    0   3.50 MBytes
+[  5]   5.00-6.00   sec  95.0 MBytes   797 Mbits/sec  905   3.50 MBytes
+[  5]   6.00-7.00   sec   111 MBytes   933 Mbits/sec    0   3.50 MBytes
+   ... 0 retransmits in every other second ...
+[  5]  48.00-49.00  sec   112 MBytes   944 Mbits/sec    0   3.50 MBytes
+[  5]  49.00-50.00  sec   112 MBytes   944 Mbits/sec    0   3.50 MBytes
+[  5]   0.00-50.00  sec  5.10 GBytes   877 Mbits/sec  905             sender
+[  5]   0.00-50.00  sec  5.10 GBytes   876 Mbits/sec                  receiver
+
+== after the connection closed (it closed while on the NPU; 1,068 closing packets went to the host)
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0

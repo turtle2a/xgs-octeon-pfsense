@@ -107,6 +107,12 @@ $pgtitle = array(gettext("Status"), gettext("XGS NPU"), gettext("Updates"));
 include("head.inc");
 ?>
 
+<div style="text-align:right;margin-bottom:8px">
+	<a class="btn btn-default btn-sm" href="xgs_lan_bridge.php"><?=gettext("LAN bridge")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_repo_update.php"><?=gettext("Updates")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_octep_status.php"><?=gettext("NPU status")?></a>
+</div>
+
 <div class="panel panel-default">
 	<div class="panel-heading">
 		<h2 class="panel-title">

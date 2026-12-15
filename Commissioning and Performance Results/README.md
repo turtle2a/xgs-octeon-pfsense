@@ -1,0 +1,83 @@
+# Commissioning and performance results
+
+SPDX-License-Identifier: GPL-2.0
+
+2026 turtle2a &lt;354865938+turtle2a@users.noreply.github.com&gt;
+
+Results of commissioning NPU flow offload in the `xgs_octep` driver on a Sophos XGS 2300 running pfSense CE 2.9.2 (kernel `kern.osreldate` 1600018), 15 December 2026. Host names and addresses are replaced with documentation values.
+
+Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep1`, through the firewall and outbound NAT. Neither port is in the LAN bridge. One TCP stream; the flow is handed to the NPU by hand 3 s into the transfer (`dev.xgs_octep.0.ft_add`).
+
+## Acceleration and performance at a glance
+
+| | Result |
+| --- | --- |
+| NPU flow offload (fast path), one TCP flow added by hand | **Pass.** 99.7% or more of the packets after the hand-over were forwarded by the NPU, in twelve runs out of twelve |
+| Throughput through the firewall and NAT with the flow offloaded | **Pass:** 927 Mbit/s over 120 s (2 retransmits), 903 Mbit/s over 50 s (1 retransmit); both figures include the first 3 s on the host path |
+| Long run | **Pass:** 120 s, every second 933 to 944 Mbit/s to the end, past the 45 s re-arm and the 60 s flow timeout |
+| Hand-over at full rate | **Pass:** no connection handed back by the NPU at cut-in in any run |
+| Hand-over at 20 Mbit/s | **Pass** |
+| Retransmits at the hand-over | 1 to 1,842, all in the second of the hand-over and none after it; the count varied from run to run with the same settings and is not explained. The transfer did not stall in any run |
+| Throughput on the host path (flow not offloaded), same day | 729 Mbit/s over 70 s, 196 retransmits |
+| MSI-X | **Pass:** 24 messages, 4 ring vectors hooked and counting |
+| Offloaded connection returning to the host, or closing | **Fault with pf's normal state tracking:** pf does not follow an offloaded connection, so it rejects its packets (state-mismatch); the transfer itself completes. **Pass with `hw.xgs_octep.ft_pf_sloppy=1`** and pf's rules left strict: the driver marked the connection's two states sloppy, the connection closed while on the NPU, state-mismatch 0 before and after, in two runs ([result](results/pfsloppy_1215_1233.txt)); the setting also applies from `/boot/loader.conf.local` ([result](results/pfsloppy_boot_1215_1258.txt)). **Pass with sloppy state set by hand** on the LAN rule and on a floating pass-out rule ([result](results/sloppy_1215_1210.txt)) |
+| Not tested | Automatic offload of new connections, more than one flow, download direction, UDP |
+
+## Summary by build
+
+| Build | What was added | Test | Result |
+| --- | --- | --- | --- |
+| before | One flow programmed in a single step | iperf3 at full rate, hand-over at +3 s | Fail in about nine runs out of ten: the NPU forwarded 1,000 to 3,000 packets and handed the connection back ([result](results/before_1215_1036.txt)). Pass at 20 Mbit/s |
+| revive | The driver puts a handed-back connection back in place (`hw.xgs_octep.ft_revive`) | Same | Fail: the NPU carried the flow for 5 s, then the traffic returned to the host, pf rejected it and the connection died. 170 Mbit/s over 50 s, 839 retransmits |
+| staged | The direction that carries the data is attached first, the other 100 ms later (`hw.xgs_octep.ft_stage_ms`) | Same, eight runs in one boot, one of 120 s and one at 20 Mbit/s | Pass, all eight ([full rate](results/staged_full_1215_1120.txt), [120 s](results/staged_120s_1215_1128.txt)) |
+| pf | `hw.xgs_octep.ft_pf_sloppy`: the driver marks pf's two states of the offloaded connection sloppy at the hand-over | pf's rules strict, four runs, two of them after a restart with the setting in `/boot/loader.conf.local`, connection left to close by itself | Pass, all four: 2 states marked each time. state-mismatch 0 after the close in runs 9 and 10 ([result](results/pfsloppy_1215_1233.txt)); 0 before run 11, not read after runs 11 and 12 ([result](results/pfsloppy_boot_1215_1258.txt)) |
+
+## Details
+
+### Runs on the staged and pf builds
+
+| Run | Rate | Packets forwarded by the NPU after the hand-over | Share | iperf3 |
+| --- | --- | ---: | ---: | --- |
+| 1, first hand-over after start-up | full | 2,758,302 | 99.9% | 50 s, 903 Mbit/s, 1 retransmit |
+| 2 | 20 Mbit/s | 59,647 | about 99.9% | not recorded |
+| 3 | full | 2,754,449 | 99.99% | not recorded |
+| 4 | full, 120 s | 2,785,673 | 99.9% | 120 s, 927 Mbit/s, 2 retransmits |
+| 5 | full | 2,747,724 | 99.96% | not recorded |
+| 6 | full | 2,764,253 | 99.96% | 40 s, 842 Mbit/s, 11 retransmits |
+| 7 | full | 2,761,154 | 99.99% | not recorded |
+| 8 | full | 2,775,259 | 99.7% | 50 s, 872 Mbit/s, 1 retransmit; flow taken off the NPU by hand about half-way |
+| 9, pf build, first hand-over after start-up | full | 2,764,738 | 99.7% | 50 s, 877 Mbit/s, 905 retransmits, all in the second of the hand-over |
+| 10, pf build | full | 2,771,200 | 99.99% | 50 s, 883 Mbit/s, 35 retransmits (33 in the second of the hand-over, 2 before it) |
+| 11, pf build, after a restart with `ft_pf_sloppy` set in the loader file | full | 2,779,769 | 99.99% | 50 s, 903 Mbit/s, 1,842 retransmits, all in the second of the hand-over |
+| 12, pf build, same boot | full | 2,807,230 | 99.99% | 50 s, 908 Mbit/s, 36 retransmits |
+
+One more run between runs 10 and 11 passed by the script's tally; its output was not kept and it is not counted.
+
+The counts are over the 17 s of each trace that follow the hand-over. At full rate the NPU forwarded about 162,000 packets a second and the host saw about 4.
+
+### Settings
+
+`/boot/loader.conf.local`: `hw.xgs_octep.offload="1"`, `hw.xgs_octep.ft="1"`, `hw.xgs_octep.ft_delay_ms="100"`. Driver defaults: `ft_stage_ms` 100, `ft_revive` 1. Module `xgs_octep.ko` for runs 1 to 8: 100,976 bytes, sha256 `d8be10eeaf5efa6fe9f4d4af19d2349d446fd240ce2e4b7486fbed9bbc08df15`. Run 9: the same with `hw.xgs_octep.ft_pf_sloppy` added, 103,288 bytes, sha256 `4293e54f1d15dedb139e3244b7f9f56fee2c1afd8784cd317afece3e0ad7cb25`, with `ft_pf_sloppy=1` set at run time (runs 9 and 10) and as `hw.xgs_octep.ft_pf_sloppy="1"` in `/boot/loader.conf.local` (runs 11 and 12).
+
+### Method
+
+```
+client:    iperf3 -B 192.0.2.4 -c 198.51.100.1 -t 60
+appliance: sysctl dev.xgs_octep.0.ft_del=1
+           sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1 5201 20 3
+```
+
+The script samples the NPU's counters every second for 20 s, hands the flow over at +3 s and prints PASS when the NPU's forwarded count keeps rising to the end.
+
+## Notes from commissioning
+
+- What decided the old failure was the rate at the moment of hand-over: the same build passed at 20 Mbit/s and failed at full rate minutes apart. The TCP sequence check setting, the hold before the hand-over (`ft_delay_ms` 0, 100, 3500), the flow timeout, checksum settings and system tunables made no difference.
+- pf and offloaded connections: with pf's normal state tracking, each close added 200 to 1,000 to pf's state-mismatch count and the connection's states stayed in pf's table as established. Sloppy state on the LAN rule alone was not enough (the WAN-side state is made by an outbound rule); with a floating pass-out rule as well the count did not move. In run 8 the flow was taken off the NPU by hand in mid-transfer; a close while the flow is still on the NPU was then run with the driver's own marking (run 9) and passed.
+- One attempt found no flow to hand over because the transfer had not started when the hand-over was tried; it is not counted as a run.
+- The status page counted the end of a transfer as a stall; it now counts a stall only when an offloaded flow's traffic is back on the host path.
+- The status page's estimated Mbit/s read about twice the real rate on the NPU row and up to four times on the host row (every packet taken as a full frame, and the host row counted its packets twice). It now takes each packet as 783 bytes and counts the host packets once: in run 12 it read 1,038 Mbit/s at its highest against iperf3's 944.
+- The status page keeps only the newest 4 `.pcap` files in `/home/pcaps`, including the trace script's captures.
+
+## Results files
+
+`results/` holds extracts of the trace script's output and of iperf3 on the client, with the same details removed.

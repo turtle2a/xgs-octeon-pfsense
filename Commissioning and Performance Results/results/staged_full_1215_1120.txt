@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# NPU flow offload, 15 Dec, staged build, full rate. First hand-over after start-up.
+# Client on octep6, iperf3 server on the WAN side (octep1), through NAT. One TCP stream.
+
+== on the firewall
+$ sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1 5201 20 3
+flowtrace 20261215-112025: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+gate: hw.xgs_octep.offload=1 dev.xgs_octep.0.offload=1
+sec  rx_wire  wire_to_wire  rx_kn  mflow_not_active  event
+1  561911  0  560224  561838
+2  656395  0  654691  656322
+3  808577  906  805750  807598  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  945497  136102  808693  809322
+5  1140598  331160  808736  809365
+   ... wire_to_wire +162,000 to +163,000 every second, rx_kn +4 ...
+20  3568723  2759208  808813  809440
+xgs_octep0: ft: staged: orig direction attached, reply in 100 ms
+xgs_octep0: ft: stage 2: reply direction attached, rc 0
+  verdict: PASS (NPU sustained to end)
+  npu: +2758302 wire-to-wire after add; flat 0s from +0s
+  verify mismatches: 0  flow-create failures: 0
+
+== client side (iperf3 -t 50)
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-50.00  sec  5.26 GBytes   903 Mbits/sec    1             sender
+[  5]   0.00-50.00  sec  5.25 GBytes   902 Mbits/sec                  receiver

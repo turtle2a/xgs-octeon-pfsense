@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# NPU flow offload, 15 Dec, build before the staged cut-in, full rate. The usual failure.
+
+== on the firewall
+$ sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1 5201 20 3
+flowtrace 20261215-103615: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+sec  rx_wire  wire_to_wire  rx_kn  mflow_not_active  event
+1  12646329  147988  12496530  11918022
+2  12700968  147988  12551062  11972661
+3  12779851  148191  12629787  12049559  ft_add: Input/output error (rc 1)
+4  12839873  148191  12689930  12106731
+   ... wire_to_wire flat, all traffic on the host path ...
+20  13877881  148191  13727691  13144739
+  verdict: FAIL (ft_add rejected (rc 1))
+
+The NPU forwarded 203 packets and handed the connection back before the driver had read it back.
+The same build, minutes earlier, at 20 Mbit/s (iperf3 -b 20M): PASS, +59,696 packets, forwarding to the end.
+
+== revive build, 10:50, full rate: forwarding for 5 s, then the connection died
+  npu: +770614 wire-to-wire after add; flat 12s from +9s
+[  5]   0.00-50.00  sec  1011 MBytes   170 Mbits/sec  839             sender

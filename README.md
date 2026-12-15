@@ -59,12 +59,28 @@ The full list of appliances is in
 | Boot, NPU handshake, port discovery | verified |
 | `octep0..11` interfaces, RX, TX, ping, NAT | working (Port1 verified by capture) |
 | Firmware offload gate on at boot (`offload=1 fw_cfg=0x3`) | on, verified |
-| iperf to 192.168.1.1, no accel, 0 retries | OK (Task 5) |
-| Flow offload / acceleration | **partial**: one NAT'd flow programs and the NPU forwards about 550 frames, then stalls (the same stall as the Linux driver); work paused, default off (Task 4) |
+| iperf through the firewall, no accel, 0 retries | OK (Task 5) |
+| Flow offload / acceleration | **working for one TCP flow added by hand**, default off: 99.7% or more of the packets forwarded by the NPU in twelve runs, 927 Mbit/s over 120 s ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
 | SFP cages / 10G ports | not tested (Task 7) |
 | Real link state and media on `octepN` | not yet (media is fixed, status always active) |
 | Status page `xgs_octep_status.php` | working: banners, flow indicators, pcap, iperf (Task 10; under test) |
 | LAN bridge page `xgs_lan_bridge.php` | working for clients on the first ticked port: bridge, address, DHCP server and firewall rule, also after a reboot (1.03-alpha; under test) |
+
+### Flow offload and pf
+
+pf does not see a connection's packets while the NPU forwards it, so with pf's normal state tracking it rejects them as out of sequence when the connection returns to the host or closes (`pfctl -si` counts them as state-mismatch). Only relevant if you turn flow offload on.
+
+The flow offload results in this repository were taken with these lines in `/boot/loader.conf.local`. Use the same three to get the same behaviour:
+
+    hw.xgs_octep.ft="1"
+    hw.xgs_octep.ft_delay_ms="100"
+    hw.xgs_octep.ft_pf_sloppy="1"
+
+`ft_pf_sloppy` deals with pf: at the hand-over the driver marks pf's two states of that one connection sloppy, as a rule's `keep state (sloppy)` would. No firewall rule is changed and other connections keep pf's normal checking. Tested on an XGS 2300: both states marked, the connection closed while on the NPU, no state-mismatch. It can also be set at run time (`sysctl hw.xgs_octep.ft_pf_sloppy=1`).
+
+- **To opt out:** remove the `ft_pf_sloppy` line (the driver default is 0). pf then rejects the packets of an offloaded connection when it returns to the host or closes.
+- **After a pfSense update:** the driver only touches pf on the kernel version it was built for (`kern.osreldate` 1600018). With another kernel it leaves pf alone and says so in `dmesg`, until the module is rebuilt.
+- **Without the driver setting:** State type Sloppy on the LAN rule plus a Floating pass-out TCP rule (Quick, Sloppy) on the NPU ports does the same by hand, for all traffic those rules match.
 
 ## Vulnerabilities
 
@@ -112,6 +128,11 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.portup` | 1 | no | raise every NPU port |
 | `hw.xgs_octep.ifaces` | 0 | `1` | create `octepN` interfaces and receive |
 | `hw.xgs_octep.tx` | 0 | `1` | transmit from `octepN` |
+| `hw.xgs_octep.ft` | 0 | no | allow handing one TCP flow to the NPU by hand (`sysctl dev.xgs_octep.0.ft_add=1`, release with `ft_del=1`) |
+| `hw.xgs_octep.ft_stage_ms` | 100 | no | gap between attaching the data direction of a flow and the other direction (0: both at once) |
+| `hw.xgs_octep.ft_revive` | 1 | no | put a connection the NPU hands back at cut-in back in place |
+| `hw.xgs_octep.ft_delay_ms` | 3500 | no | hold before a hand-over starts (0: none; the tests used 100) |
+| `hw.xgs_octep.ft_pf_sloppy` | 0 | no | mark pf's states of the offloaded connection sloppy; set to 1 with flow offload (see Flow offload and pf) |
 | `hw.amdiommu.enable` | 0 | no | AMD IOMMU driver (P1). Do not enable yet: with it on, the test box lost its SATA disk at boot (see CHANGELOG Task 11) |
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
@@ -280,6 +301,22 @@ Update an installed module (upload the new file first, then):
 Both hashes must match. `kldload: can't load xgs_octep: module already loaded`
 is expected when updating, since the old module is still loaded. Reboot to run
 the new one. The NPU can take 1 to 3 minutes after boot to answer.
+
+### Updating an existing install
+
+The project folder on the firewall has to be a `git clone` (see Installation). As root, in that folder, one of:
+
+    /bin/sh ./repo-update.sh            # pull, then install only if needed
+    /bin/sh ./repo-update.sh --check    # report only
+
+or by hand:
+
+    /usr/local/bin/git pull
+    /bin/sh ./install.sh
+
+or open the **Updates** page, `https://<firewall>/xgs_repo_update.php`, and update from there. If the folder refuses to update because files were changed by hand, `repo-update.sh --force` sets those files aside (`git stash`, nothing is deleted) and then updates.
+
+The update says whether a reboot is recommended. When the driver module has changed, the old module stays loaded until the reboot. Loader settings in `/boot/loader.conf.local` that `install.sh` does not set (the flow offload lines, for example) are yours to add; see Loader tunables.
 
 ### Verify
 

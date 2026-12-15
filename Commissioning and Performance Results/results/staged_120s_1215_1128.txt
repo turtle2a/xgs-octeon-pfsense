@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# NPU flow offload, 15 Dec, staged build, full rate, 120 s. Fourth hand-over in the same boot.
+
+== on the firewall
+$ sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1 5201 20 3
+flowtrace 20261215-112846: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+sec  rx_wire  wire_to_wire  rx_kn  mflow_not_active  event
+1  19335410  17428100  1902466  1906616
+2  19428304  17428100  1995396  1999510
+3  19574049  17429007  2141123  2144348  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  19732222  17586681  2142133  2144847
+5  19894460  17748915  2142137  2144851
+   ... wire_to_wire +162,000 every second, rx_kn +4 ...
+20  22360312  20214680  2142222  2144936
+  verdict: PASS (NPU sustained to end)
+  npu: +2785673 wire-to-wire after add; flat 0s from +0s
+
+== client side (iperf3 -t 120)
+   ... every second 933 to 944 Mbits/sec ...
+[  5] 117.00-118.00 sec   112 MBytes   944 Mbits/sec    0   3.54 MBytes
+[  5] 118.00-119.00 sec   112 MBytes   944 Mbits/sec    0   3.54 MBytes
+[  5] 119.00-120.00 sec   111 MBytes   933 Mbits/sec    0   3.54 MBytes
+[ ID] Interval           Transfer     Bitrate         Retr
+[  5]   0.00-120.00 sec  12.9 GBytes   927 Mbits/sec    2             sender
+[  5]   0.00-120.00 sec  12.9 GBytes   926 Mbits/sec                  receiver

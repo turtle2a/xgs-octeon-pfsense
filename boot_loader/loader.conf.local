@@ -1,9 +1,10 @@
-# SPDX-License-Identifier: GPL-2.0-or-later
-# Copyright (c) 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
 xgs_octep_load="YES"
 hw.xgs_octep.autostart="1"
 hw.xgs_octep.ifaces="1"
 hw.xgs_octep.tx="1"
+hw.xgs_octep.ft="1"
+hw.xgs_octep.ft_delay_ms="100"
+hw.xgs_octep.ft_pf_sloppy="1"
 hw.clflush_disable="1"
 legal.intel_ipw.license_ack="1"
 legal.intel_iwi.license_ack="1"

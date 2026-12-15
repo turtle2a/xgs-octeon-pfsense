@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# pf with sloppy state, 15 Dec, staged build, full rate. LAN rule and a floating pass-out rule
+# (octep1 and octep6, TCP) both set to State type: Sloppy.
+
+== rules loaded
+$ pfctl -sr | grep -i sloppy
+pass out quick on octep1 inet proto tcp all flags S/SA keep state (if-bound, sloppy)
+pass out quick on octep6 inet proto tcp all flags S/SA keep state (if-bound, sloppy)
+pass in quick on octep6 inet proto tcp from <LAN__NETWORK> to any flags S/SA keep state (if-bound, sloppy)
+
+== before the run
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                      7805
+
+== run 8
+flowtrace 20261215-121054: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+  verdict: PASS (NPU sustained to end)
+  npu: +2775259 wire-to-wire after add; flat 0s from +0s
+
+== about 25 s in, the flow was taken off the NPU by hand; the transfer carried on through the host
+$ sysctl dev.xgs_octep.0.ft_del=1
+$ pfctl -ss -vv | grep -A 3 ':5201'
+octep6 tcp 198.51.100.1:5201 <- 192.0.2.4:38339       ESTABLISHED:ESTABLISHED
+   age 00:00:47, 836340:845455 pkts, rule 103, sloppy
+octep1 tcp 198.51.100.9:17153 (192.0.2.4:38339) -> 198.51.100.1:5201       ESTABLISHED:ESTABLISHED
+   age 00:00:47, 836340:845456 pkts, rule 92, sloppy
+
+== client side (iperf3 -t 50)
+[  5]   0.00-50.00  sec  5.07 GBytes   872 Mbits/sec    1             sender
+[  5]   0.00-50.01  sec  5.07 GBytes   871 Mbits/sec                  receiver
+
+== after the transfer ended
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                      7805
+The two states of the connection were gone from pf's table.
+
+== for comparison, the run before, with only the LAN rule sloppy: the close added 198
+  state-mismatch                      7607   (before)
+  state-mismatch                      7805   (after the transfer ended)

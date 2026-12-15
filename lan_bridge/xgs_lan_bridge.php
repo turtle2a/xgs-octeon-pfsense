@@ -547,6 +547,12 @@ $pgtitle = array(gettext("Interfaces"), gettext("XGS LAN bridge"));
 include("head.inc");
 ?>
 
+<div style="text-align:right;margin-bottom:8px">
+	<a class="btn btn-default btn-sm" href="xgs_lan_bridge.php"><?=gettext("LAN bridge")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_repo_update.php"><?=gettext("Updates")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_octep_status.php"><?=gettext("NPU status")?></a>
+</div>
+
 <?php if ($msg !== ""): ?>
 <div class="alert alert-<?=$msgclass?>"><?=htmlspecialchars($msg)?></div>
 <?php endif; ?>

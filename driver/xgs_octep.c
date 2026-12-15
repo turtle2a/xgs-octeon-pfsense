@@ -19,6 +19,7 @@
 #include <sys/bus.h>
 #include <sys/malloc.h>
 #include <sys/rman.h>
+#include <sys/smp.h>
 #include <sys/priv.h>
 #include <sys/sbuf.h>
 #include <sys/sysctl.h>
@@ -39,12 +40,20 @@
 #include <net/if_types.h>
 #include <net/ethernet.h>
 #include <net/vnet.h>
+#include <netinet/in.h>
+#include <sys/bus.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
 
+#include <net/netmap.h>
+#include <dev/netmap/netmap_kern.h>
+
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
+
+#include <sys/linker.h>
+#include <net/pfvar.h>
 
 #define	XO_VENDOR_ID		0x177d
 #define	XO_DEVICE_ID		0xa300
@@ -129,6 +138,8 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_OUT_CTL_ATTR_MASK	((1ULL << 23) | (7ULL << 32) | (7ULL << 28) | (7ULL << 24))
 
 #define	XO_RING_COUNT		8
+#define	XO_MSIX_RING_BASE	16
+#define	XO_MSIX_RINGS		4
 #define	XO_IQ_DESCS		256
 #define	XO_OQ_DESCS		1024
 #define	XO_INSTR_SIZE		64
@@ -207,7 +218,10 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_RPC_CFG_TIMEOUT_MS	3000
 #define	XO_RPC_CMD_TIMEOUT_MS	2000
 #define	XO_RPC_SETTLE_MS	500
+#define	RPC_CMD_FW_STATE_REV_SET	0
+#define	RPC_CMD_FW_L3_FWD_STATE_REV_SET	1
 #define	RPC_CMD_FW_CFG_PARAMS_SET	2
+#define	RPC_CMD_ADD_LIVE_UID	18
 #define	RPC_CMD_PLATFORM_READ	36
 #define	XO_RPC_CMD_SYS_CNT_READ	44
 #define	XO_RPC_CMD_SHIFT_MAX	4
@@ -219,11 +233,15 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	RPC_CMD_LO_MFLOW_READ	40
 #define	XO_FT_CONN_BASE		10000
 #define	XO_FT_NHOP_BASE		100
-#define	XO_FT_NWA_IFACE_BASE	2
+#define	XO_FT_NWA_IFACE_BASE	0
 #define	XO_FT_MIN_FRAMES	100
 #define	XO_FT_MAX_AGE_MS	4000
 #define	XO_FT_TIMEOUT_S		60
-#define	XO_FT_BRCTL		0xe
+#define	XO_FT_CONN_PENDING	2
+#define	XO_FT_CONN_AT_RETRANS	64
+#define	XO_FT_MAX_RETRANS	10
+#define	XO_FT_REVIVE_FAST_S	10
+#define	XO_FT_BRCTL		0xf
 #define	XO_FT_VERDICT		2
 #define	XO_FT_CONN_REV		1
 #define	XO_FT_ACTION_FWD	1
@@ -265,9 +283,97 @@ static int xo_dp_debug = 0;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, dp_debug, CTLFLAG_RDTUN, &xo_dp_debug, 0,
     "log drops, stalls, packet rates and moved NPU counters (default off)");
 
+static int xo_health_s = 60;
+static int xo_ft_rearm_s = 45;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_rearm_s, CTLFLAG_RWTUN, &xo_ft_rearm_s, 0,
+    "seconds between proactive microflow re-programs while a flow is live (0 off, default 45)");
+static int xo_ft_delay_ms = 3500;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_delay_ms, CTLFLAG_RWTUN, &xo_ft_delay_ms, 0,
+    "hold a new flow on the host path this many ms before programming it via ft_add (0 off, default 3500)");
+/*
+ * The coprocessor gives a connection back to the host after ten packets in a row with the same
+ * acknowledgement, end and window. A cut-in at full rate makes that many: frames still queued on
+ * the host path arrive behind the ones forwarded directly. Sending the connection again, with no
+ * microflow in it, puts the entry back to valid.
+ */
+static int xo_ft_revive = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_revive, CTLFLAG_RWTUN, &xo_ft_revive, 0,
+    "put a connection the NPU gave back for repeated segments back to valid (0 off, default 1)");
+/*
+ * Attach the direction that carries the data first and the other this many ms later. The repeats
+ * a cut-in makes are acknowledgements, and they pass on the host path while the second direction
+ * is not yet in hardware, so the NPU does not count them against the connection.
+ */
+static int xo_ft_stage_ms = 100;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_stage_ms, CTLFLAG_RWTUN, &xo_ft_stage_ms, 0,
+    "ms between attaching the data direction and the other one (0 both at once, default 100)");
+/*
+ * pf sees none of a connection's packets while the NPU forwards it, so it rejects them as out of
+ * sequence when the connection returns to the host or closes. 1 marks pf's states of the
+ * connection sloppy at the hand-over, as a rule's "keep state (sloppy)" would, for that
+ * connection only.
+ */
+static int xo_ft_pf_sloppy = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_pf_sloppy, CTLFLAG_RWTUN, &xo_ft_pf_sloppy, 0,
+    "mark pf's states of a connection handed to the NPU sloppy (0 off, default 0)");
+static int xo_ft_mflow_timeout = XO_FT_TIMEOUT_S;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_mflow_timeout, CTLFLAG_RWTUN, &xo_ft_mflow_timeout, 0,
+    "microflow idle timeout in seconds sent to the NPU (default 60)");
+static int xo_ft_debug = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_debug, CTLFLAG_RWTUN, &xo_ft_debug, 0,
+    "log every microflow re-arm result, not only failures (default 0)");
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, health_s, CTLFLAG_RDTUN, &xo_health_s, 60,
+    "seconds between NPU fast-path health lines in dmesg (default 60, 0 off)");
+
+static int xo_enable_msix = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, enable_msix, CTLFLAG_RDTUN, &xo_enable_msix, 1,
+    "allocate MSI-X messages for the NPU rings (default on)");
+static int xo_msix_want = 24;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, msix_want, CTLFLAG_RDTUN, &xo_msix_want, 24,
+    "MSI-X messages to request: ring queues sit at table 16+srn+n, so 24 (default 24)");
+static int xo_enable_aim = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, enable_aim, CTLFLAG_RDTUN, &xo_enable_aim, 1,
+    "adaptive interrupt moderation for the NPU rings (default on)");
+
 static int xo_ft = 0;
-SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft, CTLFLAG_RDTUN, &xo_ft, 0,
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft, CTLFLAG_RWTUN, &xo_ft, 0,
     "allow programming one NPU flow by hand with ft_add (default off)");
+/*
+ * A next hop names its egress by the logical interface number, with nothing added; the microflow
+ * asks for all four header rewrites. Both as measured on the Linux driver (its build 5). The
+ * values before, 2 and 0xe, made the coprocessor forward a few hundred frames and stop.
+ */
+static int xo_ft_iface_base = XO_FT_NWA_IFACE_BASE;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_nhop_iface_base, CTLFLAG_RWTUN, &xo_ft_iface_base, 0,
+    "offset added to the logical interface number in a next hop (default 0)");
+/*
+ * What the Linux driver sends each time the gate is switched on, before the gate itself: the
+ * live user id every connection made here carries (0), and the two revisions every microflow
+ * carries. Stated, not assumed.
+ */
+static int xo_ft_live_uid_add = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_live_uid_add, CTLFLAG_RWTUN, &xo_ft_live_uid_add, 0,
+    "register live user id 0 when the gate is switched on (default on)");
+static int xo_ft_rev_at_enable = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_rev_at_enable, CTLFLAG_RWTUN, &xo_ft_rev_at_enable, 0,
+    "send the firewall-state and L3 forwarding revisions when the gate is switched on (default on)");
+static int xo_ft_rev = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_rev, CTLFLAG_RWTUN, &xo_ft_rev, 0,
+    "the revision sent at switch-on and carried by each microflow (default 0)");
+/*
+ * The coprocessor's TCP sequence check (fw_cfg bit 1). A flow made here carries no TCP state, and
+ * with the check on the coprocessor forwards about a thousand frames, counts TCP_MAX_RETRANS and
+ * hands the connection back. 0 clears the bit the next time the gate is switched.
+ */
+static int xo_ft_tcp_seq_chk = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_tcp_seq_chk, CTLFLAG_RWTUN, &xo_ft_tcp_seq_chk, 0,
+    "keep the coprocessor's TCP sequence check on when the gate is switched (default on)");
+static int xo_ft_brctl = XO_FT_BRCTL;
+static int xo_ft_tx_echo = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_tx_echo, CTLFLAG_RWTUN, &xo_ft_tx_echo, 0,
+    "stamp the NPU flow id into host-forwarded TCP frames (default 1)");
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_brctl, CTLFLAG_RWTUN, &xo_ft_brctl, 0,
+    "header rewrite bits of a microflow, 0 to 15 (default 15)");
 
 struct xo_dma {
 	bus_dma_tag_t	tag;
@@ -299,6 +405,7 @@ struct xo_ft_slot {
 	uint8_t		rev;
 	uint16_t	tag;
 	uint64_t	frames;
+	uint64_t	bytes;
 	uint64_t	seq;
 	int		last_seen;
 	uint8_t		proto;
@@ -318,6 +425,9 @@ struct xo_port {
 	uint16_t	tag;
 	uint8_t		iface;
 	uint8_t		mac[ETHER_ADDR_LEN];
+	bool		nm_on;
+	struct mtx	nm_lock;
+	struct mbufq	nm_rxq;
 };
 
 struct xo_fclt_window {
@@ -327,12 +437,39 @@ struct xo_fclt_window {
 	uint32_t	dbell_count;
 };
 
+struct xo_tx_flow {
+	bool			valid;
+	uint8_t			proto;
+	uint8_t			src[4];
+	uint8_t			dst[4];
+	uint16_t		sport;
+	uint16_t		dport;
+	uint32_t		ident;
+};
+
 struct xo_softc {
 	device_t		dev;
 	struct resource		*bar0;
 	struct resource		*bar2;
 	int			rid0;
 	int			rid2;
+	int			msix_count;
+	int			aim_on;
+	struct resource		*msix_res[XO_RING_COUNT];
+	void			*msix_cookie[XO_RING_COUNT];
+	int			msix_rid[XO_RING_COUNT];
+	uint32_t		msix_hits[XO_RING_COUNT];
+	uint32_t		msix_hooked;
+	uint32_t		msix_bound;
+	uint64_t		rpc_ack_us;
+	uint64_t		hl_w2w;
+	uint64_t		hl_mflow;
+	struct xo_tx_flow	tx_flow[2];
+	struct timeout_task	health;
+	struct timeout_task	rearm;
+	struct timeout_task	revive;
+	struct timeout_task	stage;
+	struct xo_softc		*msix_self[XO_RING_COUNT];
 	bus_size_t		bar0_len;
 	bus_size_t		bar2_len;
 
@@ -418,6 +555,13 @@ struct xo_softc {
 	uint32_t		ft_programmed;
 	uint32_t		ft_failed;
 	uint32_t		ft_reclaimed;
+	uint32_t		ft_revived;
+	uint32_t		ft_rv_seen;
+	int			ft_stage_dir;
+	int			ft_rv_wait;
+	int			ft_rv_last;
+	int			ft_add_ticks;
+	uint8_t			ft_fc[XO_FT_FLOW_LEN];
 	bool			stopping;
 	bool			ready;
 	bool			nwa_done;
@@ -651,6 +795,7 @@ xo_nwa_discover(struct xo_softc *sc)
 	sc->nwa_reply_len = reply_len;
 	sc->nwa_words = words;
 	if (marker != XO_NWA_REPLY_MARKER || status != 0) {
+		device_printf(sc->dev, "NWA reply rejected: marker=%#x status=%#x\n", marker, status);
 		err = EIO;
 	} else {
 		sc->nwa_done = true;
@@ -1097,6 +1242,7 @@ xo_rpc_setup(struct xo_softc *sc)
 	const struct xo_fclt_window *f = &sc->fac[MV_FACILITY_RPC];
 	uint64_t cfg, live, posted, done, desc_end;
 	uint32_t revision, i, hi;
+	sbintime_t t0;
 	int err;
 
 	if (sc->rpc_ready)
@@ -1141,6 +1287,7 @@ xo_rpc_setup(struct xo_softc *sc)
 	if (err != 0)
 		return (err);
 
+	t0 = getsbinuptime();
 	for (i = 0; i < XO_RPC_CFG_TIMEOUT_MS; i++) {
 		live = xo_rpc_rd64(sc, XO_RPCS_AT_CFG);
 		if (((live >> 56) & 0xff) != 0) {
@@ -1153,7 +1300,9 @@ xo_rpc_setup(struct xo_softc *sc)
 			sc->rpc_posted = posted;
 			sc->rpc_ready = true;
 			sc->fw_cfg_known = false;
-			device_printf(sc->dev, "rpc: NPU acknowledged after %u ms\n", i);
+			sc->rpc_ack_us = (uint64_t)(getsbinuptime() - t0) / SBT_1US;
+			device_printf(sc->dev, "rpc: NPU acknowledged after %u ms (%ju us)\n", i,
+			    (uintmax_t)sc->rpc_ack_us);
 			pause_sbt("xorpc", XO_RPC_SETTLE_MS * SBT_1MS, 0, C_HARDCLOCK);
 			return (0);
 		}
@@ -1241,6 +1390,24 @@ xo_rpc_submit(struct xo_softc *sc, uint8_t command, const uint8_t *payload, uint
 	return (0);
 }
 
+/* The live user id and the revisions, as the Linux driver sends them at switch-on. */
+static void
+xo_ft_prepare(struct xo_softc *sc)
+{
+	uint8_t uid[4] = {}, rev[2];
+	int uid_err = -1, fw_err = -1, l3_err = -1;
+
+	if (xo_ft_live_uid_add != 0)
+		uid_err = xo_rpc_submit(sc, RPC_CMD_ADD_LIVE_UID, uid, sizeof(uid));
+	if (xo_ft_rev_at_enable != 0) {
+		le16enc(rev, (uint16_t)xo_ft_rev);
+		fw_err = xo_rpc_submit(sc, RPC_CMD_FW_STATE_REV_SET, rev, sizeof(rev));
+		l3_err = xo_rpc_submit(sc, RPC_CMD_FW_L3_FWD_STATE_REV_SET, rev, sizeof(rev));
+	}
+	device_printf(sc->dev, "ft: prepare: live user id 0 (%d) revisions %d fw_state (%d) l3_fwd (%d); "
+	    "-1 = not sent\n", uid_err, xo_ft_rev, fw_err, l3_err);
+}
+
 static int
 xo_offload_set(struct xo_softc *sc, bool on)
 {
@@ -1253,6 +1420,12 @@ xo_offload_set(struct xo_softc *sc, bool on)
 		fw |= XO_FWCFG_FASTPATH_ON;
 	else
 		fw &= ~XO_FWCFG_FASTPATH_ON;
+	if (xo_ft_tcp_seq_chk != 0)
+		fw |= XO_FWCFG_TCP_SEQ_CHECK;
+	else
+		fw &= ~XO_FWCFG_TCP_SEQ_CHECK;
+	if (on)
+		xo_ft_prepare(sc);
 	payload[0] = fw & 0xff;
 	payload[1] = fw >> 8;
 	err = xo_rpc_submit(sc, RPC_CMD_FW_CFG_PARAMS_SET, payload, sizeof(payload));
@@ -1454,6 +1627,79 @@ xo_if_ioctl(if_t ifp, u_long cmd, caddr_t data)
 	}
 }
 
+static int
+xo_lif_update(struct xo_softc *sc, struct xo_port *p)
+{
+	uint8_t lif[18] = {};
+	int err;
+
+	if (p == NULL)
+		return (ENOENT);
+	le32enc(lif, (uint32_t)p->iface << 12);
+	memcpy(lif + 4, p->mac, ETHER_ADDR_LEN);
+	le16enc(lif + 10, XO_LIF_MTU);
+	lif[12] = XO_LIF_FWD_L3;
+	lif[14] = XO_LIF_PRIV_MASK_DF;
+	le16enc(lif + 16, 0x000f);
+	err = xo_rpc_submit(sc, XO_RPC_CMD_LIF_ADD, lif, sizeof(lif));
+	if (err != 0 || xo_ft_debug)
+		device_printf(sc->dev, "ft: lif update iface %u rc %d\n", p->iface, err);
+	return (err);
+}
+
+static int
+xo_lif_update_iface(struct xo_softc *sc, int iface)
+{
+	u_int i, n = atomic_load_acq_int(&sc->nports_if);
+
+	if (iface < 0)
+		return (ENOENT);
+	for (i = 0; i < n; i++)
+		if (sc->port[i].iface == iface)
+			return (xo_lif_update(sc, &sc->port[i]));
+	if (xo_ft_debug)
+		device_printf(sc->dev, "ft: lif update: no port for iface %d\n", iface);
+	return (ENOENT);
+}
+
+static void
+xo_tx_flow_set(struct xo_tx_flow *f, uint32_t id, uint32_t rev, const uint8_t *src, uint16_t sport,
+    const uint8_t *dst, uint16_t dport)
+{
+	f->valid = true;
+	f->proto = IPPROTO_TCP;
+	memcpy(f->src, src, 4);
+	memcpy(f->dst, dst, 4);
+	f->sport = sport;
+	f->dport = dport;
+	f->ident = (id & XO_RX_FLOW_ID_MASK) | ((rev & XO_RX_FLOW_REV_MASK) << XO_RX_FLOW_REV_SHIFT) |
+	    XO_RX_FLOW_VALID;
+}
+
+/* Flow id to stamp into a host-forwarded TCP frame: matches its post-NAT tuple against the flow. */
+static uint32_t
+xo_tx_flow_ident(struct xo_softc *sc, struct mbuf *m)
+{
+	uint8_t h[38];
+	uint32_t i;
+
+	if (!xo_ft_tx_echo || m->m_pkthdr.len < (int)sizeof(h))
+		return (0);
+	m_copydata(m, 0, sizeof(h), (caddr_t)h);
+	if (be16dec(h + 12) != ETHERTYPE_IP || h[14] != 0x45 ||
+	    (h[23] != IPPROTO_TCP && h[23] != IPPROTO_UDP) || (be16dec(h + 20) & 0x3fff) != 0)
+		return (0);
+	for (i = 0; i < 2; i++) {
+		const struct xo_tx_flow *f = &sc->tx_flow[i];
+
+		if (f->valid && f->proto == h[23] && memcmp(f->src, h + 26, 4) == 0 &&
+		    memcmp(f->dst, h + 30, 4) == 0 && f->sport == be16dec(h + 34) &&
+		    f->dport == be16dec(h + 36))
+			return (f->ident);
+	}
+	return (0);
+}
+
 static void
 xo_tx_instr(struct xo_ring *r, uint32_t slot, bus_addr_t dptr, uint32_t len, uint8_t iface)
 {
@@ -1479,7 +1725,7 @@ xo_if_transmit(if_t ifp, struct mbuf *m)
 	struct xo_port *p = if_getsoftc(ifp);
 	struct xo_softc *sc = p->sc;
 	struct xo_ring *r = &sc->ring[0];
-	uint32_t slot, len, wire_len, pending;
+	uint32_t slot, len, wire_len, pending, flow_ident;
 	uint8_t *buf;
 
 	if (!sc->want_tx || !sc->dp_up || !r->in_cfg || sc->stopping ||
@@ -1512,6 +1758,9 @@ xo_if_transmit(if_t ifp, struct mbuf *m)
 	memset(buf, 0, XO_TX_TAG_LEN);
 	be16enc(buf, p->tag);
 	buf[XO_TX_PPORT_HLEN] = 1;
+	flow_ident = xo_tx_flow_ident(sc, m);
+	if (flow_ident != 0)
+		le32enc(buf + XO_TX_PPORT_HLEN + 8, flow_ident);
 	wire_len = len < XO_TX_MIN_FRAME ? XO_TX_MIN_FRAME : len;
 	memset(buf + XO_TX_TAG_LEN + len, 0, wire_len - len);
 	m_copydata(m, 0, len, (caddr_t)(buf + XO_TX_TAG_LEN));
@@ -1548,6 +1797,160 @@ xo_media_status(struct ifnet *ifp __unused, struct ifmediareq *ifmr)
 {
 	ifmr->ifm_status = IFM_AVALID | IFM_ACTIVE;
 	ifmr->ifm_active = IFM_ETHER | IFM_AUTO;
+}
+
+static int
+xo_nm_register(struct netmap_adapter *na, int onoff)
+{
+	struct xo_port *p = if_getsoftc(na->ifp);
+
+	mtx_lock(&p->nm_lock);
+	p->nm_on = onoff != 0;
+	if (!p->nm_on)
+		mbufq_drain(&p->nm_rxq);
+	mtx_unlock(&p->nm_lock);
+	if (onoff)
+		nm_set_native_flags(na);
+	else
+		nm_clear_native_flags(na);
+	return (0);
+}
+
+static int
+xo_nm_txsync(struct netmap_kring *kring, int flags)
+{
+	struct netmap_adapter *na = kring->na;
+	struct netmap_ring *ring = kring->ring;
+	struct xo_port *p = if_getsoftc(na->ifp);
+	struct xo_softc *sc = p->sc;
+	struct xo_ring *r = &sc->ring[0];
+	u_int const lim = kring->nkr_num_slots - 1;
+	u_int const head = kring->rhead;
+	u_int nm_i = kring->nr_hwcur;
+	uint32_t slot_i, len, wire_len, pending;
+	uint8_t *buf;
+
+	if (head > lim)
+		return (netmap_ring_reinit(kring));
+	mtx_lock(&sc->tx_lock);
+	if (!sc->want_tx || !sc->dp_up || !r->in_cfg || sc->stopping) {
+		mtx_unlock(&sc->tx_lock);
+		return (ENETDOWN);
+	}
+	while (nm_i != head) {
+		struct netmap_slot *slot = &ring->slot[nm_i];
+
+		pending = (uint32_t)xo_ring_rd(sc, r->ring, XO_R_IN_INSTR_DBELL);
+		if (pending >= XO_IQ_DESCS - 1)
+			break;
+		len = slot->len;
+		if (len >= ETHER_HDR_LEN &&
+		    len <= XO_LIF_MTU + ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN) {
+			slot_i = sc->tx_prod;
+			buf = (uint8_t *)r->txbuf.vaddr + (size_t)slot_i * XO_TX_BUF_STRIDE;
+			memset(buf, 0, XO_TX_TAG_LEN);
+			be16enc(buf, p->tag);
+			buf[XO_TX_PPORT_HLEN] = 1;
+			wire_len = len < XO_TX_MIN_FRAME ? XO_TX_MIN_FRAME : len;
+			memset(buf + XO_TX_TAG_LEN + len, 0, wire_len - len);
+			memcpy(buf + XO_TX_TAG_LEN, NMB(na, slot), len);
+			bus_dmamap_sync(r->txbuf.tag, r->txbuf.map, BUS_DMASYNC_PREWRITE);
+			xo_tx_instr(r, slot_i, r->txbuf.paddr + (bus_addr_t)slot_i * XO_TX_BUF_STRIDE,
+			    XO_TX_TAG_LEN + wire_len, p->iface);
+			bus_dmamap_sync(r->instr.tag, r->instr.map, BUS_DMASYNC_PREWRITE);
+			atomic_thread_fence_rel();
+			sc->tx_prod = (slot_i + 1) % XO_IQ_DESCS;
+			xo_ring_wr(sc, r->ring, XO_R_IN_INSTR_DBELL, 1);
+			sc->tx_frames++;
+			if_inc_counter(p->ifp, IFCOUNTER_OPACKETS, 1);
+			if_inc_counter(p->ifp, IFCOUNTER_OBYTES, len);
+		} else {
+			if_inc_counter(p->ifp, IFCOUNTER_OERRORS, 1);
+		}
+		nm_i = nm_next(nm_i, lim);
+	}
+	kring->nr_hwcur = nm_i;
+	pending = (uint32_t)xo_ring_rd(sc, r->ring, XO_R_IN_INSTR_DBELL);
+	mtx_unlock(&sc->tx_lock);
+	if (pending == 0 || (flags & NAF_FORCE_RECLAIM))
+		kring->nr_hwtail = nm_prev(kring->nr_hwcur, lim);
+	return (0);
+}
+
+static void
+xo_nm_rx_deliver(struct xo_port *p, struct mbuf *m)
+{
+	mtx_lock(&p->nm_lock);
+	if (!p->nm_on) {
+		mtx_unlock(&p->nm_lock);
+		if_input(p->ifp, m);
+		return;
+	}
+	if (mbufq_full(&p->nm_rxq)) {
+		mtx_unlock(&p->nm_lock);
+		if_inc_counter(p->ifp, IFCOUNTER_IQDROPS, 1);
+		m_freem(m);
+		return;
+	}
+	mbufq_enqueue(&p->nm_rxq, m);
+	mtx_unlock(&p->nm_lock);
+	netmap_rx_irq(p->ifp, 0, NULL);
+}
+
+static int
+xo_nm_rxsync(struct netmap_kring *kring, int flags)
+{
+	struct netmap_adapter *na = kring->na;
+	struct netmap_ring *ring = kring->ring;
+	struct xo_port *p = if_getsoftc(na->ifp);
+	struct mbuf *m;
+	u_int const lim = kring->nkr_num_slots - 1;
+	u_int const head = kring->rhead;
+	u_int nm_i, stop_i;
+
+	(void)flags;
+	if (head > lim)
+		return (netmap_ring_reinit(kring));
+	mtx_lock(&p->nm_lock);
+	stop_i = nm_prev(kring->nr_hwcur, lim);
+	nm_i = kring->nr_hwtail;
+	while (nm_i != stop_i && (m = mbufq_dequeue(&p->nm_rxq)) != NULL) {
+		struct netmap_slot *slot = &ring->slot[nm_i];
+		uint32_t len = m->m_pkthdr.len;
+
+		if (len <= NETMAP_BUF_SIZE(na)) {
+			m_copydata(m, 0, len, NMB(na, slot));
+			slot->len = len;
+			slot->flags = 0;
+			nm_i = nm_next(nm_i, lim);
+		}
+		m_freem(m);
+	}
+	kring->nr_hwtail = nm_i;
+	kring->nr_hwcur = head;
+	mtx_unlock(&p->nm_lock);
+	return (0);
+}
+
+static void
+xo_netmap_attach(struct xo_softc *sc, struct xo_port *p, int iface)
+{
+	struct netmap_adapter na;
+
+	bzero(&na, sizeof(na));
+	na.ifp = p->ifp;
+	na.num_tx_rings = 1;
+	na.num_rx_rings = 1;
+	na.num_tx_desc = XO_IQ_DESCS;
+	na.num_rx_desc = XO_OQ_DESCS;
+	na.nm_register = xo_nm_register;
+	na.nm_txsync = xo_nm_txsync;
+	na.nm_rxsync = xo_nm_rxsync;
+	mtx_init(&p->nm_lock, "xo nm", NULL, MTX_DEF);
+	mbufq_init(&p->nm_rxq, XO_OQ_DESCS);
+	netmap_attach(&na);
+	device_printf(sc->dev, "octep%d: netmap attached, TX %d RX %d slots\n",
+	    iface, na.num_tx_desc, na.num_rx_desc);
 }
 
 static int
@@ -1638,6 +2041,7 @@ xo_ifaces_create(struct xo_softc *sc)
 		if_setcapabilities(p->ifp, IFCAP_LINKSTATE);
 		if_setcapenable(p->ifp, IFCAP_LINKSTATE);
 		ether_ifattach(p->ifp, p->mac);
+		xo_netmap_attach(sc, p, iface);
 		if_setdrvflagbits(p->ifp, IFF_DRV_RUNNING, 0);
 		if_link_state_change(p->ifp, LINK_STATE_UP);
 		device_printf(sc->dev, "octep%d: tag %u mac %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -1797,8 +2201,10 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 		memcpy(e->dmac, t.dmac, ETHER_ADDR_LEN);
 		e->vlan = t.vlan;
 		e->frames = 0;
+		e->bytes = 0;
 	}
 	e->frames++;
+	e->bytes += frame_len;
 	e->seq = ++sc->flow_seq;
 	e->last_seen = ticks;
 	mtx_unlock(&sc->flow_lock);
@@ -1867,7 +2273,7 @@ xo_rx_ring(struct xo_softc *sc, struct xo_ring *r)
 			if_inc_counter(p->ifp, IFCOUNTER_IPACKETS, 1);
 			if_inc_counter(p->ifp, IFCOUNTER_IBYTES, frame_len);
 			sc->rx_frames++;
-			if_input(p->ifp, m);
+			xo_nm_rx_deliver(p, m);
 		}
 
 		for (j = 0; j < span; j++)
@@ -2360,7 +2766,7 @@ xo_ft_dump(struct xo_softc *sc, const char *name, const uint8_t *p, uint32_t len
 	char line[3 * 16 + 1];
 	uint32_t i, j, n;
 
-	if (sc->dp_debug == 0)
+	if (sc->dp_debug == 0 && xo_ft_debug == 0)
 		return;
 	for (i = 0; i < len; i += 16) {
 		n = MIN(16, len - i);
@@ -2377,12 +2783,13 @@ xo_ft_mflow(uint8_t *p, uint32_t id, uint32_t rev, uint32_t dir, uint32_t conn, 
 	memset(p, 0, XO_FT_MFLOW_LEN);
 	le32enc(p, id | rev << XO_RX_FLOW_REV_SHIFT | 0x80000000U);
 	if (!clear) {
-		le32enc(p + 4, XO_FT_ACTION_FWD << 16 | dir << 23 | (XO_FT_BRCTL & 0xf) << 24 |
+		le32enc(p + 4, XO_FT_ACTION_FWD << 16 | dir << 23 | ((uint32_t)xo_ft_brctl & 0xf) << 24 |
 		    XO_FT_STATE_ACTIVE << 28);
-		le32enc(p + 28, XO_FT_TIMEOUT_S);
+		le32enc(p + 28, (uint32_t)xo_ft_mflow_timeout);
 	}
+	le32enc(p + 8, (uint32_t)xo_ft_rev & 0xffff);
 	le32enc(p + 12, conn);
-	le32enc(p + 16, XO_FT_CONN_REV << 16);
+	le32enc(p + 16, XO_FT_CONN_REV << 16 | ((uint32_t)xo_ft_rev & 0xffff));
 	le32enc(p + 20, nhop);
 }
 
@@ -2492,6 +2899,12 @@ xo_ft_check_conn(struct xo_softc *sc, const uint8_t *payload)
 	err = xo_ft_conn_read(sc, le32dec(payload), &entry);
 	if (err != 0)
 		return (err);
+	/* Written as asked and already given back: the caller revives it, it is not a bad write. */
+	if (xo_ft_revive != 0 && (le32dec(entry) >> 30) == XO_FT_CONN_PENDING &&
+	    ((le32dec(entry) ^ le32dec(payload + 4)) & 0x0078ffffU) == 0 &&
+	    le32dec(entry + 8) == le32dec(payload + 12) &&
+	    memcmp(entry + 80, payload + XO_FT_FLOW_OFF_NAT, 24) == 0)
+		return (EINPROGRESS);
 	if (((le32dec(entry) ^ le32dec(payload + 4)) & 0xc078ffffU) != 0 ||
 	    le32dec(entry + 8) != le32dec(payload + 12) ||
 	    memcmp(entry + 80, payload + XO_FT_FLOW_OFF_NAT, 24) != 0) {
@@ -2507,6 +2920,7 @@ static int
 xo_ft_flow_write(struct xo_softc *sc, uint8_t cmd, const uint8_t *payload, uint16_t len)
 {
 	unsigned int attempt;
+	uint32_t valid = cmd == RPC_CMD_FLOW_CREATE_FP ? le32dec(payload + XO_FT_FLOW_OFF_VALID) : 0;
 	int err;
 
 	if (cmd == RPC_CMD_FLOW_CREATE_FP) {
@@ -2522,8 +2936,10 @@ xo_ft_flow_write(struct xo_softc *sc, uint8_t cmd, const uint8_t *payload, uint1
 	for (attempt = 0; attempt < 3; attempt++) {
 		if (attempt != 0)
 			pause_sbt("xoft", 5 * SBT_1MS, 0, C_HARDCLOCK);
-		err = xo_ft_check_mflow(sc, payload + XO_FT_FLOW_OFF_MFLOW_O, true);
-		if (err == 0)
+		err = 0;
+		if ((valid & 1) != 0)
+			err = xo_ft_check_mflow(sc, payload + XO_FT_FLOW_OFF_MFLOW_O, true);
+		if (err == 0 && (valid & 2) != 0)
 			err = xo_ft_check_mflow(sc, payload + XO_FT_FLOW_OFF_MFLOW_R, true);
 		if (err == 0)
 			err = xo_ft_check_conn(sc, payload);
@@ -2534,11 +2950,11 @@ xo_ft_flow_write(struct xo_softc *sc, uint8_t cmd, const uint8_t *payload, uint1
 }
 
 static void
-xo_ft_teardown(struct xo_softc *sc)
+xo_ft_reclaim_conn(struct xo_softc *sc)
 {
-	uint8_t req[8] = {}, m[XO_FT_MFLOW_LEN];
+	uint8_t req[8] = {};
 	const uint8_t *entry;
-	uint32_t conn = XO_FT_CONN_BASE, flags, i;
+	uint32_t conn = XO_FT_CONN_BASE, flags;
 
 	if (xo_ft_conn_read(sc, conn, &entry) == 0) {
 		flags = le32dec(entry);
@@ -2549,11 +2965,22 @@ xo_ft_teardown(struct xo_softc *sc)
 				sc->ft_reclaimed++;
 		}
 	}
+}
+
+static void
+xo_ft_teardown(struct xo_softc *sc)
+{
+	uint8_t m[XO_FT_MFLOW_LEN];
+	uint32_t conn = XO_FT_CONN_BASE, i;
+
+	xo_ft_reclaim_conn(sc);
 	for (i = 0; i < 2; i++) {
 		xo_ft_mflow(m, sc->ft_id[i], sc->ft_rev[i], 0, conn, XO_FT_NHOP_BASE + i, true);
 		(void)xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
 	}
 	sc->ft_used = false;
+	sc->ft_stage_dir = -1;
+	memset(sc->tx_flow, 0, sizeof(sc->tx_flow));
 }
 
 /* Copy the best reverse-direction TCP pair; orig is the side whose peer shows SNAT. */
@@ -2598,6 +3025,67 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 	return (found);
 }
 
+/* pf's lookup, found by name so the module loads whether or not pf is there. */
+typedef struct pf_kstate *xo_pf_find_t(const struct pf_state_key_cmp *, u_int, int *);
+static xo_pf_find_t *xo_pf_find;
+
+static int
+xo_pf_in_file(linker_file_t lf, void *arg)
+{
+	caddr_t *sym = arg;
+
+	if (*sym == NULL)
+		*sym = linker_file_lookup_symbol(lf, "pf_find_state_all", 0);
+	return (0);
+}
+
+/*
+ * Mark every state pf holds for one direction's tuple sloppy. Returns how many, -1 without pf,
+ * -2 on a kernel other than the one this module was built and checked against: pf's state layout
+ * is not a stable interface, so after a system update pf is left alone until the module is rebuilt.
+ */
+static int
+xo_pf_mark_sloppy(const struct xo_ft_slot *t)
+{
+	static const u_int dirs[2] = { PF_IN, PF_OUT };
+	struct pf_state_key_cmp key;
+	struct pf_kstate *s;
+	caddr_t sym = NULL;
+	int d, order, n = 0;
+
+	if (osreldate != __FreeBSD_version)
+		return (-2);
+	if (xo_pf_find == NULL) {
+		(void)linker_file_foreach(xo_pf_in_file, &sym);
+		if (sym == NULL)
+			return (-1);
+		xo_pf_find = (xo_pf_find_t *)sym;
+	}
+	CURVNET_SET(vnet0);
+	for (d = 0; d < 2; d++) {
+		for (order = 0; order < 2; order++) {
+			/* pf compares the whole key, so every byte of it is set */
+			bzero(&key, sizeof(key));
+			key.af = AF_INET;
+			key.proto = IPPROTO_TCP;
+			memcpy(&key.addr[order].v4, t->src, 4);
+			memcpy(&key.addr[1 - order].v4, t->dst, 4);
+			key.port[order] = htons(t->sport);
+			key.port[1 - order] = htons(t->dport);
+			s = xo_pf_find(&key, dirs[d], NULL);
+			if (s == NULL)
+				continue;
+			if (s->direction == dirs[d] && (s->state_flags & PFSTATE_SLOPPY) == 0) {
+				s->state_flags |= PFSTATE_SLOPPY;
+				n++;
+			}
+			PF_STATE_UNLOCK(s);
+		}
+	}
+	CURVNET_RESTORE();
+	return (n);
+}
+
 static int
 xo_ft_add(struct xo_softc *sc)
 {
@@ -2605,9 +3093,9 @@ xo_ft_add(struct xo_softc *sc)
 	struct xo_ft_slot a, b;
 	uint8_t *nat;
 	uint32_t flags;
-	int err, ia, ib;
+	int err, ia, ib, first;
 	const char *step = "none";
-	bool snat, dnat;
+	bool snat, dnat, pending = false;
 
 	sx_assert(&sc->lock, SA_XLOCKED);
 	if (!sc->rpc_ready || !sc->offload_on)
@@ -2618,13 +3106,18 @@ xo_ft_add(struct xo_softc *sc)
 		return (EBUSY);
 	if (!xo_ft_pick(sc, &a, &b))
 		return (ENOENT);
+	if (sc->ft_id[0] != 0 || sc->ft_id[1] != 0)
+		xo_ft_teardown(sc);
+	else
+		xo_ft_reclaim_conn(sc);
+	xo_ft_prepare(sc);
 	ia = xo_iface_for_tag(a.tag);
 	ib = xo_iface_for_tag(b.tag);
 	if (ia < 0 || ib < 0)
 		return (ENODEV);
 
-	xo_ft_nhop(nh[0], XO_FT_NHOP_BASE, b.smac, b.dmac, ib + XO_FT_NWA_IFACE_BASE);
-	xo_ft_nhop(nh[1], XO_FT_NHOP_BASE + 1, a.smac, a.dmac, ia + XO_FT_NWA_IFACE_BASE);
+	xo_ft_nhop(nh[0], XO_FT_NHOP_BASE, b.smac, b.dmac, ib + xo_ft_iface_base);
+	xo_ft_nhop(nh[1], XO_FT_NHOP_BASE + 1, a.smac, a.dmac, ia + xo_ft_iface_base);
 
 	memset(fc, 0, sizeof(fc));
 	le32enc(fc, XO_FT_CONN_BASE);
@@ -2643,7 +3136,8 @@ xo_ft_add(struct xo_softc *sc)
 	flags = XO_FT_CONN_REV | (XO_FT_VERDICT & 3) << 21 | 1U << 30 | (uint32_t)snat << 20 |
 	    (uint32_t)dnat << 19;
 	le32enc(fc + 4, flags);
-	le32enc(fc + XO_FT_FLOW_OFF_VALID, 3);
+	first = b.bytes > a.bytes ? 1 : 0;
+	le32enc(fc + XO_FT_FLOW_OFF_VALID, xo_ft_stage_ms > 0 ? 1U << first : 3);
 	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_O, a.id, a.rev, 0, XO_FT_CONN_BASE, XO_FT_NHOP_BASE,
 	    false);
 	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_R, b.id, b.rev, 1, XO_FT_CONN_BASE,
@@ -2663,6 +3157,12 @@ xo_ft_add(struct xo_softc *sc)
 		step = "flow-create";
 		err = xo_ft_flow_write(sc, RPC_CMD_FLOW_CREATE_FP, fc, sizeof(fc));
 	}
+	if (err == EINPROGRESS) {
+		device_printf(sc->dev, "ft: conn %u given back at cut-in, reviving\n",
+		    XO_FT_CONN_BASE);
+		pending = true;
+		err = 0;
+	}
 	if (err != 0) {
 		sc->ft_failed++;
 		device_printf(sc->dev, "ft: program failed at %s (%d) ids %u/%u\n", step, err,
@@ -2675,6 +3175,31 @@ xo_ft_add(struct xo_softc *sc)
 	}
 	sc->ft_used = true;
 	sc->ft_programmed++;
+	memcpy(sc->ft_fc, fc, sizeof(sc->ft_fc));
+	sc->ft_add_ticks = ticks;
+	sc->ft_rv_wait = 0;
+	sc->ft_rv_seen = 0;
+	if (xo_ft_pf_sloppy != 0) {
+		int na = xo_pf_mark_sloppy(&a), nb = xo_pf_mark_sloppy(&b);
+
+		device_printf(sc->dev, "ft: pf: %d state(s) marked sloppy%s\n",
+		    imax(na, 0) + imax(nb, 0), na == -1 ? " (pf not found)" :
+		    na == -2 ? " (kernel differs from the build, pf left alone)" : "");
+	}
+	sc->ft_stage_dir = -1;
+	if (xo_ft_stage_ms > 0) {
+		sc->ft_stage_dir = 1 - first;
+		device_printf(sc->dev, "ft: staged: %s direction attached (bytes %ju/%ju), %s in %d ms\n",
+		    first == 0 ? "orig" : "reply", (uintmax_t)a.bytes, (uintmax_t)b.bytes,
+		    first == 0 ? "reply" : "orig", xo_ft_stage_ms);
+		taskqueue_enqueue_timeout(sc->tq, &sc->stage, imax(xo_ft_stage_ms * hz / 1000, 1));
+	}
+	if (xo_ft_revive != 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->revive, pending ? 1 : imax(hz / 50, 1));
+	if (xo_ft_rearm_s > 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->rearm, xo_ft_rearm_s * hz);
+	xo_tx_flow_set(&sc->tx_flow[0], a.id, a.rev, b.dst, b.dport, b.src, b.sport);
+	xo_tx_flow_set(&sc->tx_flow[1], b.id, b.rev, a.dst, a.dport, a.src, a.sport);
 	xo_ft_dump(sc, "nhop-orig", nh[0], sizeof(nh[0]));
 	xo_ft_dump(sc, "nhop-reply", nh[1], sizeof(nh[1]));
 	xo_ft_dump(sc, "flow-create", fc, sizeof(fc));
@@ -2707,6 +3232,8 @@ xo_sysctl_ft_add(SYSCTL_HANDLER_ARGS)
 		return (EINVAL);
 	if (xo_ft == 0)
 		return (EPERM);
+	if (xo_ft_delay_ms > 0)
+		pause_sbt("xoftd", (sbintime_t)xo_ft_delay_ms * SBT_1MS, 0, C_HARDCLOCK);
 	sx_xlock(&sc->lock);
 	error = xo_ft_add(sc);
 	sx_xunlock(&sc->lock);
@@ -2730,10 +3257,13 @@ xo_sysctl_ft_del(SYSCTL_HANDLER_ARGS)
 	if (xo_ft == 0)
 		return (EPERM);
 	sx_xlock(&sc->lock);
-	if (!sc->rpc_ready || !sc->plat_known || !sc->ft_used)
+	if (!sc->rpc_ready || !sc->plat_known)
 		error = ENOENT;
 	else {
-		xo_ft_teardown(sc);
+		if (sc->ft_used)
+			xo_ft_teardown(sc);
+		else
+			xo_ft_reclaim_conn(sc);
 		device_printf(sc->dev, "ft: released conn %u\n", XO_FT_CONN_BASE);
 	}
 	sx_xunlock(&sc->lock);
@@ -2752,10 +3282,10 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 		return (error);
 	sbuf_new_for_sysctl(&sb, NULL, 256, req);
 	sbuf_printf(&sb, "conn_used=%u conn_total=%u nhop_used=%u nhop_total=%u programmed=%u failed=%u "
-	    "reclaimed=%u rearmed=0 ft=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
+	    "reclaimed=%u rearmed=0 revived=%u ft=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
 	    sc->ft_used ? 1 : 0, sc->plat_known ? sc->plat_conn : 0, sc->ft_used ? 2 : 0,
 	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed, sc->ft_reclaimed,
-	    xo_ft, sc->offload_on, sc->fw_cfg);
+	    sc->ft_revived, xo_ft, sc->offload_on, sc->fw_cfg);
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
 	return (error);
@@ -2823,6 +3353,244 @@ xo_release(struct xo_softc *sc)
 	sc->nwa_reply = NULL;
 }
 
+/* Request MSI-X messages for the NPU rings; falls back to legacy INTx if none. */
+static void
+xo_msix_setup(struct xo_softc *sc)
+{
+	int count;
+
+	sc->msix_count = 0;
+	if (xo_enable_msix == 0)
+		return;
+	count = pci_msix_count(sc->dev);
+	if (count <= 0) {
+		device_printf(sc->dev, "octep: no MSI-X capability, using legacy interrupts\n");
+		return;
+	}
+	if (count > xo_msix_want)
+		count = xo_msix_want;
+	if (pci_alloc_msix(sc->dev, &count) != 0) {
+		device_printf(sc->dev, "octep: MSI-X allocation failed\n");
+		return;
+	}
+	sc->msix_count = count;
+	device_printf(sc->dev, "octep: %d MSI-X messages allocated\n", count);
+}
+
+
+static void
+xo_ft_rearm_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+	uint8_t m[XO_FT_MFLOW_LEN];
+	uint32_t i;
+	int err;
+
+	if (sc->stopping)
+		return;
+	sx_xlock(&sc->lock);
+	if (sc->ft_used && sc->rpc_ready) {
+		for (i = 0; i < 2; i++) {
+			if (sc->ft_stage_dir == (int)i)
+				continue;
+			xo_ft_mflow(m, sc->ft_id[i], sc->ft_rev[i], i, XO_FT_CONN_BASE,
+			    XO_FT_NHOP_BASE + i, false);
+			err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
+			if (err != 0 || xo_ft_debug)
+				device_printf(sc->dev, "ft: rearm id %u rc %d\n", sc->ft_id[i], err);
+		}
+	}
+	sx_xunlock(&sc->lock);
+	if (sc->ft_used && !sc->stopping && xo_ft_rearm_s > 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->rearm, xo_ft_rearm_s * hz);
+}
+
+/* Second half of a staged add: attach the direction that was left on the host path. */
+static void
+xo_ft_stage_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+	uint8_t m[XO_FT_MFLOW_LEN];
+	int dir, err;
+
+	if (sc->stopping)
+		return;
+	sx_xlock(&sc->lock);
+	dir = sc->ft_stage_dir;
+	if (sc->ft_used && sc->rpc_ready && (dir == 0 || dir == 1)) {
+		xo_ft_mflow(m, sc->ft_id[dir], sc->ft_rev[dir], dir, XO_FT_CONN_BASE,
+		    XO_FT_NHOP_BASE + dir, false);
+		err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
+		if (err == 0)
+			err = xo_ft_check_mflow(sc, m, true);
+		sc->ft_stage_dir = -1;
+		device_printf(sc->dev, "ft: stage 2: %s direction id %u attached, rc %d\n",
+		    dir == 0 ? "orig" : "reply", sc->ft_id[dir], err);
+	}
+	sx_xunlock(&sc->lock);
+}
+
+/* Watch the programmed connection; send it again when the NPU gave it back for repeated segments. */
+static void
+xo_ft_revive_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+	const uint8_t *entry;
+	uint8_t fc[XO_FT_FLOW_LEN];
+	uint32_t flags, retrans;
+	int err, next = 0;
+
+	if (sc->stopping)
+		return;
+	sx_xlock(&sc->lock);
+	if (sc->ft_used && sc->rpc_ready && xo_ft_revive != 0) {
+		next = (u_int)(ticks - sc->ft_add_ticks) < (u_int)(XO_FT_REVIVE_FAST_S * hz) ?
+		    imax(hz / 10, 1) : hz;
+		if (xo_ft_conn_read(sc, XO_FT_CONN_BASE, &entry) == 0 &&
+		    (le32dec(entry) >> 30) == XO_FT_CONN_PENDING) {
+			flags = le32dec(entry);
+			retrans = entry[XO_FT_CONN_AT_RETRANS];
+			if ((flags & 0xffff) == XO_FT_CONN_REV && retrans >= XO_FT_MAX_RETRANS) {
+				memcpy(fc, sc->ft_fc, sizeof(fc));
+				le32enc(fc + XO_FT_FLOW_OFF_VALID, 0);
+				err = xo_rpc_submit(sc, RPC_CMD_FLOW_CREATE_FP, fc, sizeof(fc));
+				if (err == 0)
+					sc->ft_revived++;
+				/* A cut-in makes its own repeats: wait longer while they keep coming. */
+				sc->ft_rv_wait = (u_int)(ticks - sc->ft_rv_last) < (u_int)hz ?
+				    imin(imax(sc->ft_rv_wait * 2, imax(hz / 50, 1)), hz) :
+				    imax(hz / 50, 1);
+				sc->ft_rv_last = ticks;
+				next = sc->ft_rv_wait;
+				if (err != 0 || xo_ft_debug != 0 || sc->ft_rv_seen < 3)
+					device_printf(sc->dev, "ft: revive conn %u rc %d, %u repeats, "
+					    "next look in %d ms\n", XO_FT_CONN_BASE, err, retrans,
+					    next * 1000 / hz);
+			} else if (xo_ft_debug != 0 || sc->ft_rv_seen < 3)
+				device_printf(sc->dev, "ft: conn %u given back, flags %#010x, %u repeats: "
+				    "not revived\n", XO_FT_CONN_BASE, flags, retrans);
+			sc->ft_rv_seen++;
+		}
+	}
+	sx_xunlock(&sc->lock);
+	if (next > 0 && !sc->stopping)
+		taskqueue_enqueue_timeout(sc->tq, &sc->revive, next);
+}
+
+static void
+xo_health_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+
+	if (sc->stopping)
+		return;
+	if (sc->rpc_ready && sc->offload_on) {
+		uint8_t payload[12];
+		const uint8_t *reply;
+		uint64_t w2w = 0, mflow = 0;
+		bool have = false;
+
+		sx_xlock(&sc->lock);
+		if (xo_accel_platform(sc) == 0) {
+			memset(payload, 0, sizeof(payload));
+			le16enc(payload + 4, XO_SYS_CNT_COUNT);
+			le32enc(payload + 8, XO_SYS_CNT_COUNT - 1);
+			if (xo_rpc_submit(sc, XO_RPC_CMD_SYS_CNT_READ + sc->plat_shift, payload,
+			    sizeof(payload)) == 0 &&
+			    sc->rpc_last_len == XO_SYS_CNT_COUNT * sizeof(uint64_t)) {
+				reply = (const uint8_t *)sc->rpc_cmd.vaddr + XO_RPC_MSG_HDR_BYTES;
+				w2w = le64dec(reply + 2 * sizeof(uint64_t));
+				mflow = le64dec(reply + 59 * sizeof(uint64_t));
+				have = true;
+			}
+		}
+		sx_xunlock(&sc->lock);
+		if (have) {
+			device_printf(sc->dev,
+			    "NPU fast path is live, in %ju us (RPC acknowledged, offload on); "
+			    "wire-to-wire %ju (+%ju since last line), mflow not active %ju (+%ju)\n",
+			    (uintmax_t)sc->rpc_ack_us, (uintmax_t)w2w,
+			    (uintmax_t)(w2w - sc->hl_w2w), (uintmax_t)mflow,
+			    (uintmax_t)(mflow - sc->hl_mflow));
+			sc->hl_w2w = w2w;
+			sc->hl_mflow = mflow;
+		} else {
+			device_printf(sc->dev,
+			    "NPU fast path is live, in %ju us (RPC acknowledged, offload on); "
+			    "counters unavailable\n", (uintmax_t)sc->rpc_ack_us);
+		}
+	} else
+		device_printf(sc->dev, "NPU fast path is NOT live (rpc %s, offload %s)\n",
+		    sc->rpc_ready ? "up" : "down", sc->offload_on ? "on" : "off");
+	taskqueue_enqueue_timeout(sc->tq, &sc->health, xo_health_s * hz);
+}
+
+static void
+xo_msix_intr(void *arg)
+{
+	struct xo_softc *sc = *(struct xo_softc **)arg;
+	int ring = (int)((struct xo_softc **)arg - sc->msix_self);
+
+	sc->msix_hits[ring]++;
+	if (!sc->stopping)
+		taskqueue_enqueue_timeout(sc->rxtq, &sc->rxpoll, 0);
+}
+
+/* Hook one MSI-X vector per ring whose resource id fits the allocation; the rest stay polled. */
+static void
+xo_msix_hook(struct xo_softc *sc)
+{
+	uint64_t rinfo;
+	u_int srn;
+	int r, err;
+
+	rinfo = bus_read_8(sc->bar0, XO_SDP_RINFO);
+	srn = rinfo == UINT64_MAX ? 0 : rinfo & 0x7f;
+	device_printf(sc->dev, "octep: MSI-X ring vectors at table %u+n (pf_srn from RINFO)\n",
+	    XO_MSIX_RING_BASE + srn);
+	for (r = 0; r < XO_MSIX_RINGS; r++) {
+		sc->msix_rid[r] = XO_MSIX_RING_BASE + srn + r + 1;
+		if (sc->msix_count == 0 || sc->msix_rid[r] > sc->msix_count) {
+			device_printf(sc->dev, "octep: ring %d has no MSI-X entry (need rid %d, have %d)\n",
+			    r, sc->msix_rid[r], sc->msix_count);
+			continue;
+		}
+		sc->msix_res[r] = bus_alloc_resource_any(sc->dev, SYS_RES_IRQ, &sc->msix_rid[r],
+		    RF_ACTIVE);
+		if (sc->msix_res[r] == NULL)
+			continue;
+		sc->msix_self[r] = sc;
+		err = bus_setup_intr(sc->dev, sc->msix_res[r], INTR_TYPE_NET | INTR_MPSAFE, NULL,
+		    xo_msix_intr, &sc->msix_self[r], &sc->msix_cookie[r]);
+		if (err != 0) {
+			device_printf(sc->dev, "octep: cannot hook ring %d: %d\n", r, err);
+			bus_release_resource(sc->dev, SYS_RES_IRQ, sc->msix_rid[r], sc->msix_res[r]);
+			sc->msix_res[r] = NULL;
+			continue;
+		}
+		sc->msix_hooked++;
+		if (mp_ncpus > 1 && bus_bind_intr(sc->dev, sc->msix_res[r], r % mp_ncpus) == 0)
+			sc->msix_bound++;
+	}
+	device_printf(sc->dev, "octep: %u of %d ring vectors hooked to MSI-X, %u bound a CPU each\n",
+	    sc->msix_hooked, XO_MSIX_RINGS, sc->msix_bound);
+}
+
+static void
+xo_msix_unhook(struct xo_softc *sc)
+{
+	int r;
+
+	for (r = 0; r < XO_RING_COUNT; r++) {
+		if (sc->msix_cookie[r] != NULL)
+			bus_teardown_intr(sc->dev, sc->msix_res[r], sc->msix_cookie[r]);
+		if (sc->msix_res[r] != NULL)
+			bus_release_resource(sc->dev, SYS_RES_IRQ, sc->msix_rid[r], sc->msix_res[r]);
+		sc->msix_cookie[r] = NULL;
+		sc->msix_res[r] = NULL;
+	}
+}
+
 static int
 xo_attach(device_t dev)
 {
@@ -2843,8 +3611,13 @@ xo_attach(device_t dev)
 	}
 	sc->bar0_len = rman_get_size(sc->bar0);
 	sc->bar2_len = rman_get_size(sc->bar2);
+	xo_msix_setup(sc);
+	sc->aim_on = xo_enable_aim != 0;
+	device_printf(dev, "octep: AIM %s\n", sc->aim_on ? "enabled" : "disabled");
 	if (sc->bar0_len < CN83XX_SDP_SCRATCH_START + sizeof(uint64_t)) {
 		device_printf(dev, "BAR0 too small (%#jx)\n", (uintmax_t)sc->bar0_len);
+		if (sc->msix_count > 0)
+			pci_release_msi(dev);
 		xo_release(sc);
 		return (ENXIO);
 	}
@@ -2895,6 +3668,18 @@ xo_attach(device_t dev)
 	SYSCTL_ADD_U32(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "ports", CTLFLAG_RD,
 	    &sc->nwa_nports, 0, "ports reported by the network agent");
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "enable_aim",
+	    CTLFLAG_RW, &sc->aim_on, 0, "adaptive interrupt moderation on (1) or off (0)");
+	SYSCTL_ADD_INT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "msix_count",
+	    CTLFLAG_RD, &sc->msix_count, 0, "MSI-X messages allocated at attach");
+	SYSCTL_ADD_U32(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "msix_hooked",
+	    CTLFLAG_RD, &sc->msix_hooked, 0, "ring vectors hooked to MSI-X");
+	SYSCTL_ADD_U64(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "rpc_ack_us",
+	    CTLFLAG_RD, &sc->rpc_ack_us, 0, "microseconds for the NPU to acknowledge the RPC channel at boot");
 
 	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO, "alloc",
@@ -2915,6 +3700,14 @@ xo_attach(device_t dev)
 
 	TIMEOUT_TASK_INIT(sc->tq, &sc->poll, 0, xo_poll_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->mon, 0, xo_mon_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->health, 0, xo_health_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->rearm, 0, xo_ft_rearm_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->revive, 0, xo_ft_revive_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->stage, 0, xo_ft_stage_task, sc);
+	sc->ft_stage_dir = -1;
+	if (xo_health_s > 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->health, xo_health_s * hz);
+	xo_msix_hook(sc);
 	if (xo_dp_debug != 0) {
 		sc->dp_debug = 1;
 		sc->mon_run = true;
@@ -2939,10 +3732,25 @@ xo_detach(device_t dev)
 	if (sc->dp_up)
 		return (EBUSY);
 	sc->stopping = true;
+	xo_msix_unhook(sc);
+	for (int i = 0; i < XO_PORT_MAX; i++)
+		if (sc->port[i].ifp != NULL) {
+			netmap_detach(sc->port[i].ifp);
+			mbufq_drain(&sc->port[i].nm_rxq);
+			mtx_destroy(&sc->port[i].nm_lock);
+		}
 	while (taskqueue_cancel_timeout(sc->tq, &sc->poll, NULL) != 0)
 		taskqueue_drain_timeout(sc->tq, &sc->poll);
 	while (taskqueue_cancel_timeout(sc->tq, &sc->mon, NULL) != 0)
 		taskqueue_drain_timeout(sc->tq, &sc->mon);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->health, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->health);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->rearm, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->rearm);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->revive, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->revive);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->stage, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->stage);
 	taskqueue_free(sc->tq);
 	while (taskqueue_cancel_timeout(sc->rxtq, &sc->rxpoll, NULL) != 0)
 		taskqueue_drain_timeout(sc->rxtq, &sc->rxpoll);
@@ -2952,6 +3760,8 @@ xo_detach(device_t dev)
 	mtx_destroy(&sc->tx_lock);
 	mtx_destroy(&sc->flow_lock);
 	xo_release(sc);
+	if (sc->msix_count > 0)
+		pci_release_msi(dev);
 	return (0);
 }
 

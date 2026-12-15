@@ -17,11 +17,17 @@ const XGS_PCAPDIR = "/home/pcaps";
 const XGS_PATHFILE = "/usr/local/etc/xgs_octep.path";
 const XGS_LOADER = "/boot/loader.conf.local";
 const XGS_FRAME_BYTES = 1500;
+const XGS_ACK_BYTES = 66;
+const XGS_EST_BYTES = (XGS_FRAME_BYTES + XGS_ACK_BYTES) / 2;
 
 function xgs_run($cmd, &$rc = null) {
 	$out = array();
 	exec($cmd . " 2>&1", $out, $rc);
 	return trim(implode("\n", $out));
+}
+
+function xgs_sysctl($oid) {
+	return xgs_run("/sbin/sysctl -n " . escapeshellarg($oid));
 }
 
 function xgs_repo() {
@@ -62,7 +68,7 @@ function xgs_ifpkts($ifn) {
 
 function xgs_pcap_pids() {
 	$pids = array();
-	foreach (array("octep0", "octep1") as $i) {
+	foreach (array("octep6", "octep1") as $i) {
 		$pid = (int)@file_get_contents("/var/run/xgs-pcap-" . $i . ".pid");
 		if ($pid > 0 && in_array(xgs_run("/bin/ps -p " . $pid . " -o comm="), array("tcpdump", "timeout"), true)) {
 			$pids[$i] = $pid;
@@ -81,13 +87,13 @@ function xgs_pcap_start($nm, $secs = 120) {
 	}
 	@mkdir(XGS_PCAPDIR, 0755, true);
 	@mkdir(XGS_LOGDIR, 0755, true);
-	foreach (array("octep0", "octep1") as $i) {
+	foreach (array("octep6", "octep1") as $i) {
 		@unlink("/var/run/xgs-pcap-" . $i . ".pid");
 		xgs_run("/usr/sbin/daemon -f -p /var/run/xgs-pcap-" . $i . ".pid -o " . XGS_LOGDIR . "/pcap-" . $i . ".log /usr/bin/timeout -k 5 -s INT " . xgs_pcap_limit($secs) . " /usr/sbin/tcpdump -n -p --immediate-mode -U -s 96 -c 1000000 -i " . $i . " -w " . escapeshellarg(XGS_PCAPDIR . "/" . $nm . "-" . $i . ".pcap") . " tcp port 5201");
 	}
 	usleep(500000);
 	$GLOBALS["xgs_pcap_fail"] = "";
-	foreach (array("octep0", "octep1") as $i) {
+	foreach (array("octep6", "octep1") as $i) {
 		if (!isset(xgs_pcap_pids()[$i])) {
 			$GLOBALS["xgs_pcap_fail"] .= " " . $i . ": not running; " . trim((string)@file_get_contents(XGS_LOGDIR . "/pcap-" . $i . ".log"));
 		}
@@ -104,12 +110,27 @@ function xgs_pcap_stop() {
 	return count($pids);
 }
 
+function xgs_active_ports() {
+	$out = array();
+	for ($i = 0; $i < 12; $i++) {
+		$n = "octep" . $i;
+		if (preg_match('/status: active/', xgs_run("/sbin/ifconfig " . $n . " 2>/dev/null"))) {
+			$out[] = $n;
+		}
+	}
+	return $out;
+}
+
 function xgs_sample() {
 	$a = xgs_accel();
 	$g = function ($i) use ($a) {
 		return $a[$i] ?? 0;
 	};
 	list(, , $kv) = xgs_status_kv();
+	$ports = array();
+	foreach (xgs_active_ports() as $n) {
+		$ports[$n] = xgs_ifpkts($n);
+	}
 	return array(
 		"t" => microtime(true),
 		"drv_stalls" => (int)($kv["stalls"] ?? 0),
@@ -118,13 +139,12 @@ function xgs_sample() {
 		"to_host" => $g(3),
 		"non_accel" => $g(40),
 		"not_active" => $g(59),
-		"octep0" => xgs_ifpkts("octep0"),
-		"octep1" => xgs_ifpkts("octep1"),
+		"ports" => $ports,
 	);
 }
 
 function xgs_gate($kv) {
-	return isset($kv["offload"], $kv["fw_cfg"]) && $kv["offload"] === "1" && hexdec($kv["fw_cfg"]) === 3;
+	return isset($kv["offload"], $kv["fw_cfg"]) && $kv["offload"] === "1" && (hexdec($kv["fw_cfg"]) & 1) === 1;
 }
 
 function xgs_status_kv() {
@@ -191,7 +211,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	} elseif ($action === "pcap_start") {
 		$nm = $pcapname !== "" ? $pcapname : date("Ymd-His");
 		if (xgs_pcap_start($nm, $pcaplimit)) {
-			$msg = sprintf(gettext("pcap started: %s/%s-octep0.pcap and -octep1.pcap (tcp port 5201, 96 B snaplen, stops after %d s)."), XGS_PCAPDIR, $nm, $pcaplimit) . $xgs_pcap_fail;
+			$msg = sprintf(gettext("pcap started: %s/%s-octep6.pcap and -octep1.pcap (tcp port 5201, 96 B snaplen, stops after %d s)."), XGS_PCAPDIR, $nm, $pcaplimit) . $xgs_pcap_fail;
 		} else {
 			$msg = gettext("A pcap is already running. Stop it first.");
 			$msgclass = "danger";
@@ -231,7 +251,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 			} else {
 				$from = $_POST["iperf_from"] ?? "custom";
 				$bind = trim($_POST["iperf_bind"] ?? "");
-				if ($from === "octep0" || $from === "octep1") {
+				if (in_array($from, xgs_active_ports(), true)) {
 					$bind = xgs_run("/sbin/ifconfig " . $from . " inet | /usr/bin/awk '/inet /{print $2; exit}'");
 					if ($bind === "") {
 						$msg = sprintf(gettext("%s has no IPv4 address."), $from);
@@ -325,6 +345,12 @@ include("head.inc");
 <div class="alert alert-<?=$msgclass?>"><pre style="margin:0;background:none;border:0"><?=htmlspecialchars($msg . ($autopcap ?? ""))?></pre></div>
 <?php endif; ?>
 
+<div style="text-align:right;margin-bottom:8px">
+	<a class="btn btn-default btn-sm" href="xgs_lan_bridge.php"><?=gettext("LAN bridge")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_repo_update.php"><?=gettext("Updates")?></a>
+	<a class="btn btn-default btn-sm" href="xgs_octep_status.php"><?=gettext("NPU status")?></a>
+</div>
+
 <div class="alert alert-<?=$gate_on ? "success" : "danger"?>" style="font-size:18px;font-weight:bold">
 	<?=gettext("OFFLOAD")?>: <span class="label label-<?=$gate_on ? "success" : "danger"?>" style="font-size:18px"><?=$gate_on ? "ON" : "OFF"?></span>
 	<span style="font-size:13px;font-weight:normal">&nbsp;<?=gettext("live gate")?> fw_cfg=<?=htmlspecialchars($kv["fw_cfg"] ?? "-")?> &nbsp;|&nbsp; <?=gettext("at boot")?>: <?=$loader_val === "1" ? "ON" : ($loader_val === "0" ? "OFF" : "unset")?></span>
@@ -346,7 +372,11 @@ include("head.inc");
 				<tr><td><?=gettext("Network agent")?></td><td><?=$nwa ? gettext("discovered") : gettext("not yet")?></td></tr>
 				<tr><td><?=gettext("Ports reported / up")?></td><td><?=htmlspecialchars(($kv["ports"] ?? "-") . " / " . ($kv["ports_up"] ?? "-"))?></td></tr>
 				<tr><td><?=gettext("Offload gate, live")?></td><td><?=$gate_on ? "1 (ON)" : "0 (OFF)"?> &nbsp; fw_cfg=<?=htmlspecialchars($kv["fw_cfg"] ?? "-")?></td></tr>
+				<tr><td><?=gettext("NPU TCP sequence check, live")?></td><td><?=isset($kv["fw_cfg"]) ? ((hexdec($kv["fw_cfg"]) & 2) ? gettext("on") : gettext("off")) : "-"?></td></tr>
 				<tr><td><?=gettext("Offload at boot (loader.conf.local)")?></td><td><?=htmlspecialchars($loader_val)?></td></tr>
+				<tr><td><?=gettext("MSI-X messages / ring vectors hooked")?></td><td><?=htmlspecialchars(xgs_sysctl("dev.xgs_octep.0.msix_count") . " / " . xgs_sysctl("dev.xgs_octep.0.msix_hooked"))?></td></tr>
+				<tr><td><?=gettext("AIM (interrupt moderation)")?></td><td><?=xgs_sysctl("dev.xgs_octep.0.enable_aim") === "1" ? gettext("on") : gettext("off")?></td></tr>
+				<tr><td><?=gettext("Fast path health (boot RPC ack)")?></td><td><?=htmlspecialchars(xgs_sysctl("dev.xgs_octep.0.rpc_ack_us") . " us")?> <?=gettext("(logged every 60 s in dmesg as NPU fast path is live)")?></td></tr>
 				<tr><td><?=gettext("Last error")?></td><td><?=htmlspecialchars($kv["last_err"] ?? "-")?></td></tr>
 			</tbody>
 		</table>
@@ -394,14 +424,14 @@ include("head.inc");
 				<button class="btn btn-danger btn-sm" name="action" value="pcap_stop"><?=gettext("Stop pcap")?></button>
 				&nbsp; <?=count(xgs_pcap_pids()) > 0 ? "<span class=\"label label-success\">pcap: RUNNING</span>" : "<span class=\"label label-default\">pcap: stopped</span>"?>
 			</p>
-			<p class="help-block" id="pcapnote"><?=gettext("The name stays until you change it. Files: /home/pcaps/NAME-octep0.pcap and NAME-octep1.pcap (newest 4 kept).")?></p>
+			<p class="help-block" id="pcapnote"><?=gettext("The name stays until you change it. Files: /home/pcaps/NAME-octep6.pcap and NAME-octep1.pcap (newest 4 kept).")?></p>
 		</div>
 
 		<h4><?=gettext("1. Offload switches")?></h4>
 		<table class="table table-condensed">
 			<tbody>
-				<tr><td><button class="btn btn-success btn-sm" name="action" value="live_on">1 live ON</button></td><td><?=gettext("Gate on now (fw_cfg 0x3). Live ON can run at about 50% rate.")?></td></tr>
-				<tr><td><button class="btn btn-warning btn-sm" name="action" value="live_off">0 live OFF</button></td><td><?=gettext("Gate off now (fw_cfg 0x2): host forwards all. Use for baselines.")?></td></tr>
+				<tr><td><button class="btn btn-success btn-sm" name="action" value="live_on">1 live ON</button></td><td><?=gettext("Gate on now (fw_cfg 0x1, or 0x3 with the TCP sequence check on). Live ON can run at about 50% rate.")?></td></tr>
+				<tr><td><button class="btn btn-warning btn-sm" name="action" value="live_off">0 live OFF</button></td><td><?=gettext("Gate off now (fw_cfg 0x0, or 0x2 with the TCP sequence check on): host forwards all. Use for baselines.")?></td></tr>
 				<tr><td><button class="btn btn-success btn-sm" name="action" value="boot_on">1 boot ON</button></td><td><?=gettext("Writes hw.xgs_octep.offload=1; applies next boot (reference state).")?></td></tr>
 				<tr><td><button class="btn btn-warning btn-sm" name="action" value="boot_off">0 boot OFF</button></td><td><?=gettext("Writes hw.xgs_octep.offload=0; applies next boot.")?></td></tr>
 			</tbody>
@@ -419,7 +449,7 @@ include("head.inc");
 
 		<h4><?=gettext("3. iperf3")?></h4>
 		<div class="row">
-			<div class="col-sm-2"><select class="form-control" name="iperf_from"><?php $sf = $_POST["iperf_from"] ?? "octep0"; foreach (array("octep0" => "from octep0 (LAN)", "octep1" => "from octep1 (WAN)", "custom" => "custom IP") as $k => $v) { echo "<option value=\"" . $k . "\"" . ($sf === $k ? " selected" : "") . ">" . $v . "</option>"; } ?></select></div>
+						<div class="col-sm-2"><select class="form-control" name="iperf_from"><?php $sf = $_POST["iperf_from"] ?? ""; $act = xgs_active_ports(); foreach ($act as $p) { $lbl = $p === "octep6" ? " (LAN)" : ($p === "octep1" ? " (WAN)" : ""); echo "<option value=\"" . $p . "\"" . ($sf === $p ? " selected" : "") . ">from " . $p . $lbl . "</option>"; } echo "<option value=\"custom\"" . ($sf === "custom" ? " selected" : "") . ">custom IP</option>"; ?></select></div>
 			<div class="col-sm-2"><input class="form-control" type="text" name="iperf_bind" value="<?=htmlspecialchars($_POST["iperf_bind"] ?? "")?>" placeholder="custom -B IP"></div>
 			<div class="col-sm-2"><input class="form-control" type="text" name="iperf_srv" value="<?=htmlspecialchars($_POST["iperf_srv"] ?? "192.168.1.1")?>" placeholder="server IP"></div>
 			<div class="col-sm-2"><input class="form-control" type="number" name="iperf_secs" value="<?=htmlspecialchars($_POST["iperf_secs"] ?? "30")?>" min="1" max="300"></div>
@@ -429,7 +459,7 @@ include("head.inc");
 				<button class="btn btn-danger btn-sm" name="action" value="iperf_stop"><?=gettext("Stop iperf")?></button>
 			</div>
 		</div>
-		<p class="help-block"><?=gettext("Client: this box (source octep0, octep1 or custom IP) to the server, 1-300 s; box-originated traffic is not forwarded, so it is not offloaded. Local server: accepts 1 test from a LAN host, then exits. The most realistic test is iperf from a LAN client.")?></p>
+		<p class="help-block"><?=gettext("Client: this box (source any cabled (active) port or custom IP) to the server, 1-300 s; box-originated traffic is not forwarded, so it is not offloaded. Local server: accepts 1 test from a LAN host, then exits. The most realistic test is iperf from a LAN client.")?></p>
 <?php if ($iperf_rate !== ""): ?>
 		<pre><?=htmlspecialchars("last iperf: " . $iperf_rate)?></pre>
 <?php endif; ?>
@@ -448,15 +478,16 @@ include("head.inc");
 			&nbsp; <?=gettext("longest stall (s)")?>: <span id="f-max">0</span>
 			&nbsp; <?=gettext("driver stalls / max s")?>: <span id="f-drv">-</span></p>
 		<table class="table table-striped table-hover">
-			<thead><tr><th></th><th><?=gettext("pkts since reset")?></th><th><?=gettext("pkts/s")?></th><th><?=gettext("max pkts/s")?></th><th><?=gettext("min pkts/s")?></th><th><?=gettext("est. Mbit/s")?></th></tr></thead>
+			<thead><tr><th></th><th><?=gettext("pkts since reset")?></th><th><?=gettext("pkts/s")?></th><th><?=gettext("max pkts/s")?></th><th><?=gettext("min pkts/s")?></th><th><?=gettext("est. Mbit/s")?></th><th><?=gettext("max est. Mbit/s")?></th></tr></thead>
 			<tbody>
-				<tr><td><?=gettext("Offloaded (NPU wire-to-wire)")?></td><td id="c-off">-</td><td id="r-off">-</td><td id="x-off">-</td><td id="n-off">-</td><td id="m-off">-</td></tr>
-				<tr><td><?=gettext("Not offloaded (host path)")?></td><td id="c-no">-</td><td id="r-no">-</td><td id="x-no">-</td><td id="n-no">-</td><td id="m-no">-</td></tr>
-				<tr><td>octep0 LAN (host in+out)</td><td id="c-o0">-</td><td id="r-o0">-</td><td id="x-o0">-</td><td id="n-o0">-</td><td>-</td></tr>
-				<tr><td>octep1 WAN (host in+out)</td><td id="c-o1">-</td><td id="r-o1">-</td><td id="x-o1">-</td><td id="n-o1">-</td><td>-</td></tr>
+				<tr><td><?=gettext("Offloaded (NPU wire-to-wire)")?></td><td id="c-off">-</td><td id="r-off">-</td><td id="x-off">-</td><td id="n-off">-</td><td id="m-off">-</td><td id="mm-off">-</td></tr>
+				<tr><td><?=gettext("Not offloaded (host path)")?></td><td id="c-no">-</td><td id="r-no">-</td><td id="x-no">-</td><td id="n-no">-</td><td id="m-no">-</td><td id="mm-no">-</td></tr>
+				<?php foreach (xgs_active_ports() as $p): $lbl = $p === "octep6" ? " LAN" : ($p === "octep1" ? " WAN" : ""); ?>
+				<tr><td><?=htmlspecialchars($p . $lbl)?> (host in+out)</td><td id="c-p_<?=$p?>">-</td><td id="r-p_<?=$p?>">-</td><td id="x-p_<?=$p?>">-</td><td id="n-p_<?=$p?>">-</td><td>-</td><td>-</td></tr>
+				<?php endforeach; ?>
 			</tbody>
 		</table>
-		<p class="help-block"><?=sprintf(gettext("Mbit/s is estimated at %d bytes per frame (the driver keeps no byte counters). The measured figure is the iperf result."), XGS_FRAME_BYTES)?></p>
+		<p class="help-block"><?=sprintf(gettext("Mbit/s is a rough estimate: the driver keeps no byte counters, so each packet is taken as %d bytes, the average of a full frame (%d) and an ACK (%d), which suits a one-way TCP transfer. The max column keeps the highest value until Reset counts. The measured figure is the iperf result."), XGS_EST_BYTES, XGS_FRAME_BYTES, XGS_ACK_BYTES)?></p>
 	</div>
 </div>
 
@@ -477,7 +508,7 @@ include("head.inc");
 (function () {
 	var pn = document.getElementById("pcapname"), note = document.getElementById("pcapnote");
 	function pcapNote() {
-		note.textContent = pn.value === "" ? "Blank = auto name (date-time). Files go to /home/pcaps/ (newest 4 kept)." : "Files: /home/pcaps/" + pn.value + "-octep0.pcap and /home/pcaps/" + pn.value + "-octep1.pcap (newest 4 kept). The name stays until you change it.";
+		note.textContent = pn.value === "" ? "Blank = auto name (date-time). Files go to /home/pcaps/ (newest 4 kept)." : "Files: /home/pcaps/" + pn.value + "-octep6.pcap and /home/pcaps/" + pn.value + "-octep1.pcap (newest 4 kept). The name stays until you change it.";
 	}
 	try {
 		if (pn.value === "") { pn.value = localStorage.getItem("xgsPcapName") || ""; }
@@ -497,12 +528,11 @@ include("head.inc");
 	} catch (e) {}
 })();
 (function () {
-	var FRAME = <?=XGS_FRAME_BYTES?>, KEYS = ["off", "no", "o0", "o1"], LOW = 10, BUSY = 100;
+	var FRAME = <?=XGS_EST_BYTES?>, LOW = 10, BUSY = 100;
 	var base, prev, mx, mn, st, KEY = "xgsFlow";
 	function fresh() {
 		base = null; prev = null; mx = {}; mn = {};
-		st = {seen: false, t0: null, cut: null, low: 0, n: 0, max: 0};
-		KEYS.forEach(function (k) { mx[k] = 0; mn[k] = null; });
+		st = {seen: false, npuOn: false, t0: null, cut: null, low: 0, n: 0, max: 0};
 	}
 	function save() {
 		try { sessionStorage.setItem(KEY, JSON.stringify({base: base, mx: mx, mn: mn, st: st})); } catch (e) {}
@@ -516,36 +546,39 @@ include("head.inc");
 	}
 	function reset() { fresh(); save(); }
 	function vals(s) {
-		return {
-			t: s.t,
-			off: s.offloaded,
-			no: s.to_host + s.not_active + s.non_accel,
-			o0: s.octep0["in"] + s.octep0.out,
-			o1: s.octep1["in"] + s.octep1.out
-		};
+		var v = {t: s.t, off: s.offloaded, no: s.to_host};
+		Object.keys(s.ports || {}).forEach(function (n) {
+			v["p_" + n] = s.ports[n]["in"] + s.ports[n].out;
+		});
+		return v;
 	}
-	function set(id, v) { document.getElementById(id).textContent = v; }
+	function set(id, v) {
+		var e = document.getElementById(id);
+		if (e) { e.textContent = v; }
+	}
 	function badge(id, text, cls) {
 		var e = document.getElementById(id);
 		e.textContent = text;
 		e.className = "label label-" + cls;
 	}
 	function flow(r, now) {
+		var hostBusy = r.no >= BUSY || r.o0 + r.o1 >= BUSY;
 		var total = r.off + r.no + r.o0 + r.o1, label, cls;
 		if (total >= BUSY) { st.seen = true; if (st.t0 === null) { st.t0 = now; } }
 		if (r.off >= BUSY && st.cut === null) { st.cut = ((now - st.t0) || 0).toFixed(0) + " s after first traffic"; }
-		if (st.seen && total < LOW) {
+		if (r.off >= BUSY) { st.npuOn = true; }
+		/* A stall is an offloaded flow whose traffic is back on the host path. Quiet on both paths is the flow ending. */
+		if (st.npuOn && r.off < LOW && hostBusy) {
 			st.low++;
-		} else if (total >= LOW) {
-			if (st.low >= 2 && st.low <= 10) {
-				st.n++;
-				if (st.low > st.max) { st.max = st.low; }
-			}
+			if (st.low === 2) { st.n++; }
+		} else {
+			if (st.npuOn && r.off < LOW) { st.npuOn = false; }
 			st.low = 0;
 		}
-		if (st.seen && st.low >= 2 && st.low <= 10) { label = "STALLED"; cls = "danger"; }
+		if (st.low >= 2 && st.low > st.max) { st.max = st.low; }
+		if (st.low >= 2) { label = "STALLED"; cls = "danger"; }
 		else if (r.off >= BUSY) { label = "OFFLOADED"; cls = "success"; }
-		else if (r.no >= BUSY || r.o0 + r.o1 >= BUSY) { label = "HOST"; cls = "warning"; }
+		else if (hostBusy) { label = "HOST"; cls = "warning"; }
 		else { label = "IDLE"; cls = "default"; }
 		badge("f-state", label, cls);
 		badge("f-now", Math.round(total) + " pkts/s", cls);
@@ -556,12 +589,14 @@ include("head.inc");
 	function tick() {
 		fetch("xgs_octep_status.php?ajax=1", {credentials: "same-origin"}).then(function (r) { return r.json(); }).then(function (s) {
 			if (s.error) { return; }
-			var v = vals(s), r = {};
+			var v = vals(s), r = {}, keys = Object.keys(v).filter(function (k) { return k !== "t"; });
 			set("f-drv", s.drv_stalls + " / " + s.drv_stall_max);
-			if (!base || v.off < base.off || v.no < base.no || v.o0 < base.o0 || v.o1 < base.o1) { base = v; }
-			KEYS.forEach(function (k) {
+			if (!base || keys.some(function (k) { return !(k in base) || v[k] < base[k]; })) { base = v; }
+			keys.forEach(function (k) {
+				if (!(k in mx)) { mx[k] = 0; mn[k] = null; }
+				if (k === "off" || k === "no") { set("mm-" + k, (mx[k] * FRAME * 8 / 1e6).toFixed(0)); }
 				set("c-" + k, v[k] - base[k]);
-				if (prev) {
+				if (prev && k in prev) {
 					var pps = Math.round((v[k] - prev[k]) / (v.t - prev.t));
 					r[k] = pps;
 					set("r-" + k, pps);
@@ -572,7 +607,12 @@ include("head.inc");
 					if (k === "off" || k === "no") { set("m-" + k, (pps * FRAME * 8 / 1e6).toFixed(0)); }
 				}
 			});
-			if (prev) { flow(r, v.t); }
+			if (prev) {
+				r.o0 = 0;
+				r.o1 = 0;
+				keys.forEach(function (k) { if (k.indexOf("p_") === 0) { r.o0 += r[k] || 0; } });
+				flow(r, v.t);
+			}
 			prev = v;
 			save();
 		}).catch(function () {});
