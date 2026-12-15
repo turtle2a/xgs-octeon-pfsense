@@ -32,7 +32,7 @@ debug_off() {
 }
 
 ready() {
-	echo "READY $(/bin/date +%T): start iperf3 -B 10.4.4.2 -c 192.168.1.1 -t 30 on the client within a few seconds"
+	echo "READY $(/bin/date +%T): start iperf3 -B <client address> -c <server address> -t 30 on the client within a few seconds"
 }
 
 run_boot() {
