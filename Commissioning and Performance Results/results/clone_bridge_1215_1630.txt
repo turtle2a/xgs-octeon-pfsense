@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# Fresh clone of the repository, install.sh, restart; then a flow from a client on the LAN bridge.
+# 15 Dec, full rate. Runs 13 and 14.
+
+== after the install and a restart
+$ grep xgs_octep /boot/loader.conf.local
+xgs_octep_load="YES"
+hw.xgs_octep.autostart="1"
+hw.xgs_octep.ifaces="1"
+hw.xgs_octep.tx="1"
+hw.xgs_octep.ft_delay_ms="100"
+hw.xgs_octep.ft_pf_sloppy="1"
+hw.xgs_octep.ft="1"
+$ sysctl hw.xgs_octep.ft
+hw.xgs_octep.ft: 1
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== run 13: client on octep6 (outside the bridge)
+$ sysctl dev.xgs_octep.0.ft_del=1
+dev.xgs_octep.0.ft_del: 0 -> 0
+$ sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1
+flowtrace 20261215-163005: client 192.0.2.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+3  1735780  7503  1727104  1728213  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  1898360  169874  1728716  1728421
+   ... wire_to_wire +162,000 every second ...
+20  4522134  2793537  1728827  1728532
+xgs_octep0: ft: pf: 1 state(s) marked sloppy
+xgs_octep0: ft: staged: orig direction attached, reply in 100 ms
+xgs_octep0: ft: stage 2: reply direction attached, rc 0
+  verdict: PASS (NPU sustained to end)
+  npu: +2786034 wire-to-wire after add; flat 0s from +0s
+  verify mismatches: 0  flow-create failures: 0
+
+== client side, run 13 (iperf3 -t 50)
+[  5]  12.00-13.00  sec  78.8 MBytes   661 Mbits/sec    0   3.48 MBytes
+[  5]  13.00-14.00  sec  68.8 MBytes   577 Mbits/sec  744    547 KBytes
+[  5]  14.00-15.00  sec   109 MBytes   912 Mbits/sec  2022   2.43 MBytes
+[  5]  15.00-16.00  sec   112 MBytes   944 Mbits/sec    0   2.43 MBytes
+   ... 0 retransmits in every other second ...
+[  5]   0.00-50.00  sec  5.08 GBytes   873 Mbits/sec  2766             sender
+[  5]   0.00-50.00  sec  5.08 GBytes   872 Mbits/sec                  receiver
+
+== after run 13 closed: the LAN rule here was set to sloppy state, so the driver had only the WAN-side state to mark
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+$ pfctl -ss -vv | grep -A 3 ':5201'
+octep6 tcp 198.51.100.1:5201 <- 192.0.2.4:52397       TIME_WAIT:TIME_WAIT
+   age 00:01:26, 860038:867639 pkts, rule 97, sloppy
+octep1 tcp 198.51.100.9:6044 (192.0.2.4:52397) -> 198.51.100.1:5201       TIME_WAIT:TIME_WAIT
+   age 00:01:26, 860038:867639 pkts, rule 85, allow-opts, sloppy
+
+== run 14: client on the LAN bridge (first bridge port octep0, address from the bridge's DHCP server)
+$ sh tests/scripts/pf-flow-trace.sh 203.0.113.4 198.51.100.1 5201 20 3 octep0 octep1
+flowtrace 20261215-164435: client 203.0.113.4 server 198.51.100.1 port 5201, 20s, ft_add at +3s
+3  9696745  5810930  3884540  3884733  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  9853540  5960562  3893529  3891896
+   ... wire_to_wire +162,000 every second ...
+20  12468825  8575737  3893681  3891992
+xgs_octep0: ft: pf: 2 state(s) marked sloppy
+xgs_octep0: ft: staged: orig direction attached, reply in 100 ms
+xgs_octep0: ft: stage 2: reply direction attached, rc 0
+  verdict: PASS (NPU sustained to end)
+  npu: +2764807 wire-to-wire after add; flat 0s from +0s
+  verify mismatches: 0  flow-create failures: 0
+
+== client side, run 14 (iperf3 -t 50)
+[  5]   0.00-1.00   sec  91.9 MBytes   771 Mbits/sec    0   3.20 MBytes
+[  5]  16.00-17.00  sec  70.0 MBytes   587 Mbits/sec    0   3.55 MBytes
+[  5]  17.00-18.00  sec  91.2 MBytes   765 Mbits/sec  1877   2.49 MBytes
+[  5]  18.00-19.00  sec   111 MBytes   933 Mbits/sec    0   2.49 MBytes
+   ... 0 retransmits in every other second ...
+[  5]   0.00-50.00  sec  4.97 GBytes   853 Mbits/sec  1877             sender
+[  5]   0.00-50.00  sec  4.96 GBytes   853 Mbits/sec                  receiver
+
+== after run 14 closed
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== status page, highest estimates in run 14
+Offloaded (NPU wire-to-wire)   max pkts/s 173355   max est. Mbit/s 1086
+Not offloaded (host path)      max pkts/s 127952   max est. Mbit/s 801

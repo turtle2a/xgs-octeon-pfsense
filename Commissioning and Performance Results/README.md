@@ -12,16 +12,18 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 
 | | Result |
 | --- | --- |
-| NPU flow offload (fast path), one TCP flow added by hand | **Pass.** 99.7% or more of the packets after the hand-over were forwarded by the NPU, in twelve runs out of twelve |
+| NPU flow offload (fast path), one TCP flow added by hand | **Pass.** 99.7% or more of the packets after the hand-over were forwarded by the NPU, in fourteen runs out of fourteen |
 | Throughput through the firewall and NAT with the flow offloaded | **Pass:** 927 Mbit/s over 120 s (2 retransmits), 903 Mbit/s over 50 s (1 retransmit); both figures include the first 3 s on the host path |
 | Long run | **Pass:** 120 s, every second 933 to 944 Mbit/s to the end, past the 45 s re-arm and the 60 s flow timeout |
 | Hand-over at full rate | **Pass:** no connection handed back by the NPU at cut-in in any run |
 | Hand-over at 20 Mbit/s | **Pass** |
-| Retransmits at the hand-over | 1 to 1,842, all in the second of the hand-over and none after it; the count varied from run to run with the same settings and is not explained. The transfer did not stall in any run |
+| Fresh clone of the repository, `install.sh`, restart | **Pass:** flow offload on from the boot with nothing set by hand, 99.99% ([result](results/clone_bridge_1215_1630.txt)) |
+| Flow from a client on the LAN bridge (first bridge port, address from the bridge's DHCP server) | **Pass:** 99.99%, both of pf's states marked, state-mismatch 0 after the close ([result](results/clone_bridge_1215_1630.txt)) |
+| Retransmits at the hand-over | 1 to 2,766, all in the one or two seconds of the hand-over and none after it; the count varied from run to run with the same settings and is not explained. The transfer did not stall in any run |
 | Throughput on the host path (flow not offloaded), same day | 729 Mbit/s over 70 s, 196 retransmits |
 | MSI-X | **Pass:** 24 messages, 4 ring vectors hooked and counting |
 | Offloaded connection returning to the host, or closing | **Fault with pf's normal state tracking:** pf does not follow an offloaded connection, so it rejects its packets (state-mismatch); the transfer itself completes. **Pass with `hw.xgs_octep.ft_pf_sloppy=1`** and pf's rules left strict: the driver marked the connection's two states sloppy, the connection closed while on the NPU, state-mismatch 0 before and after, in two runs ([result](results/pfsloppy_1215_1233.txt)); the setting also applies from `/boot/loader.conf.local` ([result](results/pfsloppy_boot_1215_1258.txt)). **Pass with sloppy state set by hand** on the LAN rule and on a floating pass-out rule ([result](results/sloppy_1215_1210.txt)) |
-| Not tested | Automatic offload of new connections, more than one flow, download direction, UDP |
+| Not tested | Automatic offload of new connections, more than one flow, download direction, UDP, bridge ports other than the first |
 
 ## Summary by build
 
@@ -50,8 +52,12 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 | 10, pf build | full | 2,771,200 | 99.99% | 50 s, 883 Mbit/s, 35 retransmits (33 in the second of the hand-over, 2 before it) |
 | 11, pf build, after a restart with `ft_pf_sloppy` set in the loader file | full | 2,779,769 | 99.99% | 50 s, 903 Mbit/s, 1,842 retransmits, all in the second of the hand-over |
 | 12, pf build, same boot | full | 2,807,230 | 99.99% | 50 s, 908 Mbit/s, 36 retransmits |
+| 13, fresh clone and install, settings written by `install.sh` | full | 2,786,034 | 99.99% | 50 s, 873 Mbit/s, 2,766 retransmits over the two seconds of the hand-over |
+| 14, same install, client on the LAN bridge (`octep0`) | full | 2,764,807 | 99.99% | 50 s, 853 Mbit/s, 1,877 retransmits, all in the second of the hand-over |
 
-One more run between runs 10 and 11 passed by the script's tally; its output was not kept and it is not counted.
+One more run between runs 10 and 11 passed by the script's tally; its output was not kept and it is not counted. Before run 13, three attempts on the fresh install were refused ("Operation not permitted") because the flow offload setting was not yet in the loader file; `install.sh` now writes it.
+
+In run 13 the LAN rule on `octep6` was set to sloppy state in the firewall configuration, so the driver marked only the WAN-side state (1 marked); in run 14 the bridge's rule was strict and it marked both. state-mismatch was 0 after the close in both.
 
 The counts are over the 17 s of each trace that follow the hand-over. At full rate the NPU forwarded about 162,000 packets a second and the host saw about 4.
 
