@@ -31,7 +31,7 @@ files fall into these groups:
 | Model | CPU cores | RAM | Port layout (spec string) | pfSense CE status |
 |---|---|---|---|---|
 | XGS 2100 | 4 | 8 GB | `Port8_F2MA` | Untested. |
-| **XGS 2300** | 4 | 8 GB | `Port8_F2MA` | **Tested.** `octep0` to `octep11`, RX, TX, ping and NAT work. NPU flow offload works for one TCP flow handed over by hand (off by default); new connections are not offloaded automatically yet. SFP cages and 10G ports are not tested. |
+| **XGS 2300** | 4 | 8 GB | `Port8_F2MA` | **Tested.** `octep0` to `octep11`, RX, TX, ping and NAT work. NPU flow offload works for one TCP flow handed over by hand; new connections are not offloaded automatically yet. SFP cages and 10G ports are not tested. |
 | XGS 3100 | 4 | 12 GB | `Port8_F4MA` | Untested. |
 | XGS 3300 | 8 | 16 GB | `Port8_F4MA` | Untested on pfSense (tested with the Linux driver). |
 

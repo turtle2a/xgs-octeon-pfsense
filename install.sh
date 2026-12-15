@@ -5,13 +5,13 @@
 set -eu
 TOP=$(cd "$(dirname "$0")" && pwd)
 
-# install.sh          module, boot settings, pages
-# install.sh --flow   the same, and the flow offload settings in /boot/loader.conf.local
+# install.sh            module, boot settings (flow offload settings included), pages
+# install.sh --no-flow  the same, without the flow offload settings in /boot/loader.conf.local
 FLOW=
 case "${1:-}" in
-'') ;;
---flow) FLOW=--flow ;;
-*) echo "usage: install.sh [--flow]" >&2; exit 2 ;;
+'' | --flow) ;;
+--no-flow) FLOW=--no-flow ;;
+*) echo "usage: install.sh [--no-flow]" >&2; exit 2 ;;
 esac
 sh "${TOP}/driver/install.sh" --boot ${FLOW}
 install -m 0555 "${TOP}/rc.d/xgs_octep" /usr/local/etc/rc.d/xgs_octep

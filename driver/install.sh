@@ -5,18 +5,18 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(dirname "${HERE}")
-# --boot  also write the boot settings to /boot/loader.conf.local
-# --flow  with --boot: also add the flow offload settings (see README, Flow offload and pf)
+# --boot     also write the boot settings to /boot/loader.conf.local, flow offload settings included
+# --no-flow  with --boot: leave the flow offload settings out (see README, Flow offload and pf)
 BOOT=0
-FLOW=0
+FLOW=1
 for a in "$@"; do
 	case "$a" in
 	--boot) BOOT=1 ;;
 	--flow) FLOW=1 ;;
-	*) echo "usage: install.sh [--boot] [--flow]" >&2; exit 2 ;;
+	--no-flow) FLOW=0 ;;
+	*) echo "usage: install.sh [--boot] [--no-flow]" >&2; exit 2 ;;
 	esac
 done
-[ "${FLOW}" -eq 0 ] || [ "${BOOT}" -eq 1 ] || { echo "--flow needs --boot" >&2; exit 2; }
 
 if [ -z "${SYSDIR:-}" ]; then
 	for d in "${TOP}"/src/*/sys; do
@@ -76,13 +76,21 @@ if [ "${BOOT}" -eq 1 ]; then
 	grep -q '^hw.xgs_octep.ifaces=' "${LC}" || echo 'hw.xgs_octep.ifaces="1"' >> "${LC}"
 	grep -q '^hw.xgs_octep.tx=' "${LC}" || echo 'hw.xgs_octep.tx="1"' >> "${LC}"
 	if [ "${FLOW}" -eq 1 ]; then
-		cp -p "${LC}" "${LC}.xgs-flow-$(date +%Y%m%d-%H%M%S)"
-		grep -q '^hw.xgs_octep.ft=' "${LC}" || echo 'hw.xgs_octep.ft="1"' >> "${LC}"
-		grep -q '^hw.xgs_octep.ft_delay_ms=' "${LC}" || echo 'hw.xgs_octep.ft_delay_ms="100"' >> "${LC}"
-		grep -q '^hw.xgs_octep.ft_pf_sloppy=' "${LC}" || echo 'hw.xgs_octep.ft_pf_sloppy="1"' >> "${LC}"
-		echo "flow offload settings are in ${LC}; they take effect at the next boot"
+		# A line that is already there is left as it is, so ft="0" keeps flow offload off.
+		ADDED=0
+		for kv in 'hw.xgs_octep.ft="1"' 'hw.xgs_octep.ft_delay_ms="100"' 'hw.xgs_octep.ft_pf_sloppy="1"'; do
+			if ! grep -q "^${kv%%=*}=" "${LC}"; then
+				[ "${ADDED}" -eq 1 ] || cp -p "${LC}" "${LC}.xgs-flow-$(date +%Y%m%d-%H%M%S)"
+				echo "${kv}" >> "${LC}"
+				ADDED=1
+			fi
+		done
+		if [ "${ADDED}" -eq 1 ]; then
+			echo "flow offload settings added to ${LC}; they take effect at the next boot"
+		fi
+		echo "flow offload: $(grep '^hw.xgs_octep.ft=' "${LC}") in ${LC} (to turn it off: set it to \"0\" and reboot)"
 	elif ! grep -q '^hw.xgs_octep.ft=' "${LC}"; then
-		echo "flow offload is off (no hw.xgs_octep.ft line in ${LC}); to turn it on: sh install.sh --flow, then reboot"
+		echo "flow offload settings left out (--no-flow)"
 	fi
 fi
 
