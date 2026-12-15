@@ -4,81 +4,74 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pfSense CE on Sophos XGS 2300, XGS 2100, 3100, 3300: OCTEON TX FreeBSD driver (xgs_octep)</title>
-<meta name="description" content="Run pfSense CE on a Sophos XGS 2300 (XGS2300). Open-source FreeBSD driver and install guide for the OCTEON TX NPU found in the XGS 2100, 2300, 3100 and 3300: front ports as octepN interfaces, RX, TX and NAT working. Only the XGS 2300 is tested. GPL-2.0-or-later.">
+<meta name="description" content="Run pfSense CE on a Sophos XGS 2300 (XGS2300). Open-source FreeBSD driver and install guide for the OCTEON TX NPU found in the XGS 2100, 2300, 3100 and 3300: front ports as octepN interfaces, RX, TX, NAT and NPU flow offload (fast path) working. Only the XGS 2300 is tested. GPL-2.0-or-later.">
 <meta name="keywords" content="Sophos XGS 2300, XGS2300, XGS-2300, Sophos XGS 2100, XGS2100, Sophos XGS 3100, XGS3100, Sophos XGS 3300, XGS3300, Sophos XGS pfSense, install pfSense on Sophos XGS, pfSense CE, OCTEON TX, Cavium, Marvell, FreeBSD driver, xgs_octep, NPU, firewall, router, open source">
 <link rel="canonical" href="https://turtle2a.github.io/xgs-octeon-pfsense/">
 <style>
-body{font-family:system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;line-height:1.55;color:#222}
-code,pre{background:#f3f3f3;border-radius:4px}
-code{padding:.1em .3em}
-pre{padding:.8em;overflow-x:auto}
-table{border-collapse:collapse;width:100%}
-td,th{border:1px solid #ccc;padding:.35em .6em;text-align:left}
+body{font:16px/1.55 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#1b1f23}
+h1{font-size:1.7rem;line-height:1.25}h2{margin-top:2rem;font-size:1.2rem}
+a{color:#0b5fd6}code,pre{background:#f3f4f6;border-radius:4px}code{padding:.1rem .3rem}
+pre{padding:.8rem;overflow:auto}table{border-collapse:collapse;width:100%}
+th,td{border:1px solid #d0d7de;padding:.4rem .6rem;text-align:left}
+.note{border-left:4px solid #d4a72c;background:#fff8e1;padding:.6rem 1rem}
 </style>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"xgs_octep: pfSense CE on Sophos XGS 2300","description":"FreeBSD kernel driver for the OCTEON TX NPU (PCI 177d:a300) in the Sophos XGS 2100, 2300, 3100 and 3300. Tested on the XGS 2300 only.","codeRepository":"https://github.com/turtle2a/xgs-octeon-pfsense","programmingLanguage":"C","license":"https://spdx.org/licenses/GPL-2.0-or-later.html","runtimePlatform":"pfSense CE 2.9.2 (FreeBSD 16.0-CURRENT)","url":"https://turtle2a.github.io/xgs-octeon-pfsense/"}
 </script>
 </head>
 <body>
-<h1>pfSense CE on the Sophos XGS 2300</h1>
-<p>An open-source FreeBSD kernel driver, <code>xgs_octep</code>, for the OCTEON TX
-network processor (PCI <code>177d:a300</code>) in the Sophos XGS 2300. It lets
-pfSense CE use the front ports as <code>octepN</code> interfaces. The driver is
-rewritten from our own Linux OCTEP driver and is licensed under the GNU General Public License v2.0 (GPL-2.0-or-later).</p>
-<p><strong>Firewall acceleration:</strong> the NPU forwards a flow itself (fast path) once it is handed over; hand-over is by hand for now.</p>
-<p><a href="https://turtle2a.github.io/">All projects</a> &middot; <a href="https://github.com/turtle2a/xgs-octeon-pfsense">Source, install guide on GitHub</a>
-&middot; License: <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/LICENSE">GNU General Public License v2.0</a></p>
-<pre>git clone https://github.com/turtle2a/xgs-octeon-pfsense.git</pre>
+<header>
+<h1>OCTEP driver and installer for pfSense CE on OCTEON TX XGS appliances</h1>
+<p>Run pfSense CE on OCTEON TX network appliances. The project provides the FreeBSD
+<strong>xgs_octep</strong> kernel driver, an installer and web pages for the tested
+<strong>Sophos XGS 2300</strong>, with NPU flow offload (fast path) on at boot.</p>
+<p><a href="https://turtle2a.github.io/">All projects</a> &middot; <a href="https://github.com/turtle2a/xgs-octeon-pfsense">Source on GitHub</a> &middot;
+GPL-2.0-or-later</p>
+</header>
+<main>
+<h2>What it does</h2>
+<ul>
+<li>Brings up the NPU front ports as pfSense interfaces (<code>octep0</code> to <code>octep11</code>): RX, TX, NAT.</li>
+<li>NPU flow offload, set on at boot by the install: a TCP flow handed to the NPU is forwarded by the NPU itself, 933 to 944 Mbit/s in iperf3 on the XGS 2300 (about 730 Mbit/s on the host path). Flows are handed over by hand for now; new connections are not offloaded automatically yet.</li>
+<li>Web pages: NPU status, LAN bridge (several ports on one LAN with DHCP) and updates.</li>
+<li>An uninstaller, and a boot guard for a missing NPU port.</li>
+</ul>
+<p>Test results: <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/Commissioning%20and%20Performance%20Results/README.md">commissioning and performance results</a>.</p>
 
-<h2>Status</h2>
+<h2>Supported hardware</h2>
+<div class="note"><strong>Disclaimer.</strong> Only one appliance is tested: a Sophos XGS 2300 (OCTEON TX)
+with pfSense CE 2.9.2. Other models are inferences from vendor spec files, not test results. SFP cages and
+10G ports are not tested. Test at your own risk and do not install on hardware you cannot recover. This
+project is not affiliated with or endorsed by Sophos, Netgate, Cavium or Marvell; those names are
+trademarks of their owners.</div>
 <table>
-<tr><th>Item</th><th>State</th></tr>
-<tr><td>NPU handshake, port discovery, boot hold</td><td>verified</td></tr>
-<tr><td><code>octep0..11</code> interfaces, RX, TX, ping, NAT</td><td>working</td></tr>
-<tr><td>iperf3 on the host path (no offload)</td><td>OK, about 730 Mbit/s</td></tr>
-<tr><td>NPU flow offload (fast path)</td><td><strong>working</strong> for one TCP flow handed to the NPU by hand: 99.7% or more of the packets forwarded by the NPU, iperf3 933 to 944 Mbit/s through NAT once the flow is on the NPU (927 Mbit/s averaged over 120 s, hand-over included) (<a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/Commissioning%20and%20Performance%20Results/README.md">results</a>). The setting is put in the boot loader file by the install. New connections are not offloaded automatically yet</td></tr>
-<tr><td>SFP cages and 10G ports</td><td>not tested yet</td></tr>
+<tr><th>Family</th><th>Status</th></tr>
+<tr><td>Sophos XGS 2300 (OCTEON TX)</td><td>Tested</td></tr>
+<tr><td>Sophos XGS 2100, 3100, 3300 (OCTEON TX)</td><td>Likely, untested</td></tr>
+<tr><td>Sophos XGS 4300 to 6510 (OCTEON TX2)</td><td>Unknown</td></tr>
 </table>
-
-<h2>Sophos XGS models</h2>
-<p>These four Sophos XGS firewalls use the same OCTEON TX NPU family. Only the
-XGS 2300 has been tested with pfSense CE; the others are inferred from the
-vendor spec files, so treat them as untested.</p>
-<table>
-<tr><th>Model</th><th>pfSense CE status</th></tr>
-<tr><td>Sophos XGS 2300 (XGS2300)</td><td><strong>tested</strong></td></tr>
-<tr><td>Sophos XGS 2100 (XGS2100)</td><td>untested, most likely to work</td></tr>
-<tr><td>Sophos XGS 3100 (XGS3100)</td><td>untested, most likely to work</td></tr>
-<tr><td>Sophos XGS 3300 (XGS3300)</td><td>untested on pfSense</td></tr>
-<tr><td>Sophos XGS 4300 to 6510 (OCTEON TX2)</td><td>different generation, unknown</td></tr>
-</table>
-<p>Details for all 138 appliance spec files:
+<p>The full list is in
 <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/docs/compatible-appliances.md">compatible appliances</a>.</p>
 
 <h2>Quick start</h2>
-<ol>
-<li>Install pfSense CE from the <strong>serial</strong> memstick image: write it to a
-USB stick, boot the XGS from it over a serial console, and install onto the
-disk you will use permanently.</li>
-<li>Get the project:
-<pre>git clone https://github.com/turtle2a/xgs-octeon-pfsense.git</pre>
-Copy the folder to the firewall (for example with <code>scp</code>) and run, as root:
-<pre>/bin/sh ./install.sh</pre>
-The install writes the boot settings to <code>/boot/loader.conf.local</code>, the three flow
-offload settings included (<code>hw.xgs_octep.ft="1"</code>, <code>hw.xgs_octep.ft_delay_ms="100"</code>,
-<code>hw.xgs_octep.ft_pf_sloppy="1"</code>). <code>install.sh --no-flow</code> leaves those three out.</li>
-<li>Reboot. The NPU takes 1 to 3 minutes to answer. Check:
-<pre>/sbin/sysctl dev.xgs_octep.0.status</pre></li>
-<li>Configure NAT, firewall and routing as on any pfSense install.</li>
-<li>To hand a running TCP flow to the NPU (fast path), and to take it back:
+<p>Install pfSense CE from the serial memstick image, then on the firewall, as root:</p>
+<pre>git clone https://github.com/turtle2a/xgs-octeon-pfsense.git
+cd xgs-octeon-pfsense
+/bin/sh ./install.sh
+/sbin/shutdown -r now</pre>
+<p>Hand a running TCP flow to the NPU, and take it back:</p>
 <pre>/sbin/sysctl dev.xgs_octep.0.ft_add=1
-/sbin/sysctl dev.xgs_octep.0.ft_del=1</pre></li>
-</ol>
-<p>Full steps, loader tunables and recovery are in the
-<a href="https://github.com/turtle2a/xgs-octeon-pfsense#readme">README</a>.</p>
+/sbin/sysctl dev.xgs_octep.0.ft_del=1</pre>
+<p>Read the <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/README.md">README</a> first, in particular the
+boot loader notes and "Flow offload and pf".</p>
 
-<h2>Not affiliated</h2>
-<p>This is an independent community project. Sophos, pfSense, Netgate, Cavium and
-Marvell are trademarks of their owners.</p>
+<h2>Security</h2>
+<p>A reviewed risk table with fixes and open items:
+<a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/vulnerabilities/docs/vulnerability-mitigation.md">vulnerability mitigation</a>.</p>
+
+<h2>Contribute</h2>
+<p>Test results on other appliances are the most useful contribution. Open an issue or pull request on
+<a href="https://github.com/turtle2a/xgs-octeon-pfsense">GitHub</a>.</p>
+</main>
 </body>
 </html>
