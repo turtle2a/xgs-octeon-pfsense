@@ -387,17 +387,21 @@ path: flow offload is not working yet (see Status).
 
 ### NPU flow offload (on at boot)
 
-The firmware offload gate is turned on at boot by the driver (`hw.xgs_octep.offload`
-defaults to 1). Check it:
+After `install.sh` and a reboot, flow offload is on at every boot. Nothing has to be set by hand:
 
-    /sbin/sysctl dev.xgs_octep.0.status
+| At boot | Set by | Check |
+|---|---|---|
+| The firmware offload gate is on | the driver (`hw.xgs_octep.offload` defaults to 1) | `/sbin/sysctl dev.xgs_octep.0.status` shows `offload=1 fw_cfg=0x3` |
+| Handing flows to the NPU is allowed | `install.sh`, in `/boot/loader.conf.local` (`hw.xgs_octep.ft="1"`, `ft_delay_ms="100"`, `ft_pf_sloppy="1"`) | `/sbin/sysctl hw.xgs_octep.ft` shows 1 |
 
-`offload=1 fw_cfg=0x3` means the gate is on. `/bin/sh driver/offload-check.sh`
-prints `OFFLOAD GATE: ON` or `OFF`; with `start` and `stop` around a
-transfer it shows whether frames were hardware-forwarded. Flow offload itself is
-not validated yet (Task 6), so today all traffic still takes the host path. To
-opt out, set `hw.xgs_octep.offload="0"` in `/boot/loader.conf.local` (or
-`sysctl dev.xgs_octep.0.offload=0` at run time).
+What is not automatic yet: the driver does not pick connections by itself. A running TCP flow goes to the NPU when you hand it over, and until then it is forwarded by the host:
+
+    /sbin/sysctl dev.xgs_octep.0.ft_add=1     # hand the busiest running TCP flow to the NPU
+    /sbin/sysctl dev.xgs_octep.0.ft_del=1     # take it back
+
+Once handed over, the NPU forwards the flow itself: 933 to 944 Mbit/s in iperf3 on an XGS 2300, with the host seeing a few packets a second ([results](Commissioning%20and%20Performance%20Results/README.md)). `/bin/sh driver/offload-check.sh` prints `OFFLOAD GATE: ON` or `OFF`.
+
+To opt out: `hw.xgs_octep.ft="0"` in `/boot/loader.conf.local` turns flow hand-over off; `hw.xgs_octep.offload="0"` (or `sysctl dev.xgs_octep.0.offload=0` at run time) turns the gate off as well. See also "Flow offload and pf".
 
 ## Boot guard
 
