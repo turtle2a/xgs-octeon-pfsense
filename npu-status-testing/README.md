@@ -16,3 +16,12 @@ Sections:
 - **Recent logs**: the newest 6 files from `/var/tmp/xgs-tests/`.
 
 All inputs are validated (names, IP addresses, ranges) and POSTs carry the pfSense CSRF token. Status: under test.
+
+## Handing a flow to the NPU
+
+The page shows where the traffic goes; it does not hand flows over. With flow offload on at boot (`install.sh` sets `hw.xgs_octep.ft="1"` in `/boot/loader.conf.local`), start a TCP transfer through the firewall and then, as root:
+
+    /sbin/sysctl dev.xgs_octep.0.ft_add=1     # hand the busiest running TCP flow to the NPU
+    /sbin/sysctl dev.xgs_octep.0.ft_del=1     # take it back
+
+The flow line on the page changes from HOST to OFFLOADED and the "Offloaded (NPU wire-to-wire)" row starts counting. "Operation not permitted" means `hw.xgs_octep.ft` is 0. `tests/scripts/pf-flow-trace.sh <client address> <server address>` does the hand-over and prints a PASS or FAIL verdict. Settings, pf and opt-out: "NPU flow offload (on at boot)" and "Flow offload and pf" in the main [README](../README.md).

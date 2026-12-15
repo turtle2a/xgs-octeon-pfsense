@@ -32,7 +32,7 @@ GPL-2.0-or-later</p>
 <h2>What it does</h2>
 <ul>
 <li>Brings up the NPU front ports as pfSense interfaces (<code>octep0</code> to <code>octep11</code>): RX, TX, NAT.</li>
-<li>NPU flow offload, set on at boot by the install: a TCP flow handed to the NPU is forwarded by the NPU itself, 933 to 944 Mbit/s in iperf3 on the XGS 2300 (about 730 Mbit/s on the host path). Flows are handed over by hand for now; new connections are not offloaded automatically yet.</li>
+<li>NPU flow offload (fast path), on at boot: up to 944 Mbit/s in iperf3 on the XGS 2300. Flows are handed to the NPU by hand for now (see the README).</li>
 <li>Web pages: NPU status, LAN bridge (several ports on one LAN with DHCP) and updates.</li>
 <li>An uninstaller, and a boot guard for a missing NPU port.</li>
 </ul>
@@ -59,11 +59,8 @@ trademarks of their owners.</div>
 cd xgs-octeon-pfsense
 /bin/sh ./install.sh
 /sbin/shutdown -r now</pre>
-<p>Hand a running TCP flow to the NPU, and take it back:</p>
-<pre>/sbin/sysctl dev.xgs_octep.0.ft_add=1
-/sbin/sysctl dev.xgs_octep.0.ft_del=1</pre>
 <p>Read the <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/README.md">README</a> first, in particular the
-boot loader notes and "Flow offload and pf".</p>
+boot loader notes and NPU flow offload.</p>
 
 <h2>Security</h2>
 <p>A reviewed risk table with fixes and open items:
