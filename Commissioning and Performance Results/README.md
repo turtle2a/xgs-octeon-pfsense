@@ -12,18 +12,20 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 
 | | Result |
 | --- | --- |
-| NPU flow offload (fast path), one TCP flow added by hand | **Pass.** 99.7% or more of the packets after the hand-over were forwarded by the NPU, in fourteen runs out of fourteen |
+| NPU flow offload (fast path), one TCP flow added by hand | **Pass.** 99.7% or more of the packets after the hand-over were forwarded by the NPU, in nineteen runs out of nineteen; a twentieth run with a second flow on the host path on purpose also held |
 | Throughput through the firewall and NAT with the flow offloaded | **Pass:** 927 Mbit/s over 120 s (2 retransmits), 903 Mbit/s over 50 s (1 retransmit); both figures include the first 3 s on the host path |
 | Long run | **Pass:** 120 s, every second 933 to 944 Mbit/s to the end, past the 45 s re-arm and the 60 s flow timeout |
 | Hand-over at full rate | **Pass:** no connection handed back by the NPU at cut-in in any run |
 | Hand-over at 20 Mbit/s | **Pass** |
 | Fresh clone of the repository, `install.sh`, restart | **Pass:** flow offload on from the boot with nothing set by hand, 99.99% ([result](results/clone_bridge_1215_1630.txt)) |
 | Flow from a client on the LAN bridge (first bridge port, address from the bridge's DHCP server) | **Pass:** 99.99%, both of pf's states marked, state-mismatch 0 after the close ([result](results/clone_bridge_1215_1630.txt)) |
+| LAN bridge, clients on the other member ports | **Fault before the bridge build:** a client on Port 4 got its address but no traffic passed (the NPU port takes in only frames for its own address). **Pass with the bridge build:** clients on Ports 3, 4, 5, 6 and 8 reach the bridge and the server, and a flow was handed over from each at 99.99% ([result](results/bridge_ports_1215_1720.txt)) |
+| Two flows at once, one on the NPU and one on the host path | **Pass:** 902 to 944 Mbit/s on the NPU and 577 to 755 Mbit/s to the appliance itself, together, for 60 s ([result](results/bridge_ports_1215_1720.txt)) |
 | Retransmits at the hand-over | 1 to 2,766, all in the one or two seconds of the hand-over and none after it; the count varied from run to run with the same settings and is not explained. The transfer did not stall in any run |
 | Throughput on the host path (flow not offloaded), same day | 729 Mbit/s over 70 s, 196 retransmits |
 | MSI-X | **Pass:** 24 messages, 4 ring vectors hooked and counting |
 | Offloaded connection returning to the host, or closing | **Fault with pf's normal state tracking:** pf does not follow an offloaded connection, so it rejects its packets (state-mismatch); the transfer itself completes. **Pass with `hw.xgs_octep.ft_pf_sloppy=1`** and pf's rules left strict: the driver marked the connection's two states sloppy, the connection closed while on the NPU, state-mismatch 0 before and after, in two runs ([result](results/pfsloppy_1215_1233.txt)); the setting also applies from `/boot/loader.conf.local` ([result](results/pfsloppy_boot_1215_1258.txt)). **Pass with sloppy state set by hand** on the LAN rule and on a floating pass-out rule ([result](results/sloppy_1215_1210.txt)) |
-| Not tested | Automatic offload of new connections, more than one flow, download direction, UDP, bridge ports other than the first |
+| Not tested | Automatic offload of new connections, more than one flow on the NPU at once, download direction, UDP, bridge Port 1 after the bridge build |
 
 ## Summary by build
 
@@ -32,6 +34,7 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 | before | One flow programmed in a single step | iperf3 at full rate, hand-over at +3 s | Fail in about nine runs out of ten: the NPU forwarded 1,000 to 3,000 packets and handed the connection back ([result](results/before_1215_1036.txt)). Pass at 20 Mbit/s |
 | revive | The driver puts a handed-back connection back in place (`hw.xgs_octep.ft_revive`) | Same | Fail: the NPU carried the flow for 5 s, then the traffic returned to the host, pf rejected it and the connection died. 170 Mbit/s over 50 s, 839 retransmits |
 | staged | The direction that carries the data is attached first, the other 100 ms later (`hw.xgs_octep.ft_stage_ms`) | Same, eight runs in one boot, one of 120 s and one at 20 Mbit/s | Pass, all eight ([full rate](results/staged_full_1215_1120.txt), [120 s](results/staged_120s_1215_1128.txt)) |
+| bridge | `hw.xgs_octep.bridge_fwd`: the driver opens the NPU port of each bridge member to all addresses and puts it in layer-2 mode | Clients on five bridge ports, one after the other; a port outside the bridge; two flows at once | Pass, all ([result](results/bridge_ports_1215_1720.txt)) |
 | pf | `hw.xgs_octep.ft_pf_sloppy`: the driver marks pf's two states of the offloaded connection sloppy at the hand-over | pf's rules strict, four runs, two of them after a restart with the setting in `/boot/loader.conf.local`, connection left to close by itself | Pass, all four: 2 states marked each time. state-mismatch 0 after the close in runs 9 and 10 ([result](results/pfsloppy_1215_1233.txt)); 0 before run 11, not read after runs 11 and 12 ([result](results/pfsloppy_boot_1215_1258.txt)) |
 
 ## Details
@@ -54,16 +57,24 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 | 12, pf build, same boot | full | 2,807,230 | 99.99% | 50 s, 908 Mbit/s, 36 retransmits |
 | 13, fresh clone and install, settings written by `install.sh` | full | 2,786,034 | 99.99% | 50 s, 873 Mbit/s, 2,766 retransmits over the two seconds of the hand-over |
 | 14, same install, client on the LAN bridge (`octep0`) | full | 2,764,807 | 99.99% | 50 s, 853 Mbit/s, 1,877 retransmits, all in the second of the hand-over |
+| 15, bridge build, client on bridge Port 4 (`octep3`) | full | 2,778,673 | 99.99% | 50 s, 804 Mbit/s, 52 retransmits |
+| 16, bridge Port 3 (`octep2`) | full | 2,774,743 | 99.99% | 50 s, 747 Mbit/s, 1,019 retransmits; host path at about 370 Mbit/s for the 16 s before the hand-over |
+| 17, bridge Port 6 (`octep5`) | full | 2,770,225 | 99.99% | not recorded |
+| 18, bridge Port 5 (`octep4`) | full | 2,742,892 | 99.99% | 50 s, 869 Mbit/s, 1 retransmit |
+| 19, bridge Port 8 (`octep7`) | full | 2,765,324 | 99.99% | 50 s, 908 Mbit/s, 1 retransmit |
+| 20, Port 7 (`octep6`, outside the bridge), with a second transfer from bridge Port 6 to the appliance at the same time | full | 2,783,506 | not comparable: the host carried the second transfer | 60 s, 863 Mbit/s, 15 retransmits; second transfer 694 Mbit/s |
 
 One more run between runs 10 and 11 passed by the script's tally; its output was not kept and it is not counted. Before run 13, three attempts on the fresh install were refused ("Operation not permitted") because the flow offload setting was not yet in the loader file; `install.sh` now writes it.
 
 In run 13 the LAN rule on `octep6` was set to sloppy state in the firewall configuration, so the driver marked only the WAN-side state (1 marked); in run 14 the bridge's rule was strict and it marked both. state-mismatch was 0 after the close in both.
 
+Runs 15 to 20 are on the bridge build, one boot, the client moved from port to port. One more run between runs 16 and 17 passed by the script's tally; its output was not kept and it is not counted. state-mismatch was 0 after each of runs 15 to 20.
+
 The counts are over the 17 s of each trace that follow the hand-over. At full rate the NPU forwarded about 162,000 packets a second and the host saw about 4.
 
 ### Settings
 
-`/boot/loader.conf.local`: `hw.xgs_octep.offload="1"`, `hw.xgs_octep.ft="1"`, `hw.xgs_octep.ft_delay_ms="100"`. Driver defaults: `ft_stage_ms` 100, `ft_revive` 1. Module `xgs_octep.ko` for runs 1 to 8: 100,976 bytes, sha256 `d8be10eeaf5efa6fe9f4d4af19d2349d446fd240ce2e4b7486fbed9bbc08df15`. Run 9: the same with `hw.xgs_octep.ft_pf_sloppy` added, 103,288 bytes, sha256 `4293e54f1d15dedb139e3244b7f9f56fee2c1afd8784cd317afece3e0ad7cb25`, with `ft_pf_sloppy=1` set at run time (runs 9 and 10) and as `hw.xgs_octep.ft_pf_sloppy="1"` in `/boot/loader.conf.local` (runs 11 and 12).
+`/boot/loader.conf.local`: `hw.xgs_octep.offload="1"`, `hw.xgs_octep.ft="1"`, `hw.xgs_octep.ft_delay_ms="100"`. Driver defaults: `ft_stage_ms` 100, `ft_revive` 1. Module `xgs_octep.ko` for runs 1 to 8: 100,976 bytes, sha256 `d8be10eeaf5efa6fe9f4d4af19d2349d446fd240ce2e4b7486fbed9bbc08df15`. Run 9: the same with `hw.xgs_octep.ft_pf_sloppy` added, 103,288 bytes, sha256 `4293e54f1d15dedb139e3244b7f9f56fee2c1afd8784cd317afece3e0ad7cb25`, with `ft_pf_sloppy=1` set at run time (runs 9 and 10) and as `hw.xgs_octep.ft_pf_sloppy="1"` in `/boot/loader.conf.local` (runs 11 and 12). Runs 15 to 20: the same with `hw.xgs_octep.bridge_fwd` added (default 1), 105,720 bytes, sha256 `8d399c95df1c2f7f0df69a7ad3acdba9338950e3aad88a7a92b8f60044545601`.
 
 ### Method
 
@@ -82,6 +93,8 @@ The script samples the NPU's counters every second for 20 s, hands the flow over
 - One attempt found no flow to hand over because the transfer had not started when the hand-over was tried; it is not counted as a run.
 - The status page counted the end of a transfer as a stall; it now counts a stall only when an offloaded flow's traffic is back on the host path.
 - The status page's estimated Mbit/s read about twice the real rate on the NPU row and up to four times on the host row (every packet taken as a full frame, and the host row counted its packets twice). It now takes each packet as 783 bytes and counts the host packets once: in run 12 it read 1,038 Mbit/s at its highest against iperf3's 944.
+- The host path has two speeds, about 370 and about 730 Mbit/s, for the same transfer on the same boot (runs 9, 10, 16, 17, 18 and 20 started in the slow one). It is there with and without the bridge build and is not explained. Once a flow is on the NPU it does not matter.
+- One PC with two adapters on the bridge's subnet, cabled to two bridge ports, could not use the second address until the first adapter was switched off. That is the PC's networking, not the appliance; the two-flow test used two subnets instead.
 - The status page keeps only the newest 4 `.pcap` files in `/home/pcaps`, including the trace script's captures.
 
 ## Results files

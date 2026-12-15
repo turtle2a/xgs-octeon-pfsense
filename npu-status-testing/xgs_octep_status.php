@@ -121,6 +121,30 @@ function xgs_active_ports() {
 	return $out;
 }
 
+/* "octep3" -> "octep3 (Port 4, bridge)": the fascia name, and what the port is used for */
+function xgs_port_label($p, $bridged) {
+	$n = (int)substr($p, 5);
+	$parts = array();
+	if ($n <= 7) {
+		$parts[] = "Port " . ($n + 1);
+	} elseif ($n <= 9) {
+		$parts[] = "F" . ($n - 7);
+	}
+	if ($p === "octep1") {
+		$parts[] = "WAN";
+	} elseif (in_array($p, $bridged, true)) {
+		$parts[] = "bridge";
+	} elseif ($p === "octep6") {
+		$parts[] = "LAN";
+	}
+	return $p . (count($parts) ? " (" . implode(", ", $parts) . ")" : "");
+}
+
+function xgs_bridge_members() {
+	preg_match_all('/member: (octep\d+)/', xgs_run("/sbin/ifconfig -g bridge 2>/dev/null | /usr/bin/xargs -n 1 /sbin/ifconfig 2>/dev/null"), $m);
+	return $m[1];
+}
+
 function xgs_sample() {
 	$a = xgs_accel();
 	$g = function ($i) use ($a) {
@@ -482,12 +506,12 @@ include("head.inc");
 			<tbody>
 				<tr><td><?=gettext("Offloaded (NPU wire-to-wire)")?></td><td id="c-off">-</td><td id="r-off">-</td><td id="x-off">-</td><td id="n-off">-</td><td id="m-off">-</td><td id="mm-off">-</td></tr>
 				<tr><td><?=gettext("Not offloaded (host path)")?></td><td id="c-no">-</td><td id="r-no">-</td><td id="x-no">-</td><td id="n-no">-</td><td id="m-no">-</td><td id="mm-no">-</td></tr>
-				<?php foreach (xgs_active_ports() as $p): $lbl = $p === "octep6" ? " LAN" : ($p === "octep1" ? " WAN" : ""); ?>
-				<tr><td><?=htmlspecialchars($p . $lbl)?> (host in+out)</td><td id="c-p_<?=$p?>">-</td><td id="r-p_<?=$p?>">-</td><td id="x-p_<?=$p?>">-</td><td id="n-p_<?=$p?>">-</td><td>-</td><td>-</td></tr>
+				<?php $xgs_br = xgs_bridge_members(); foreach (xgs_active_ports() as $p): ?>
+				<tr><td><?=htmlspecialchars(xgs_port_label($p, $xgs_br))?>, <?=gettext("host in+out")?></td><td id="c-p_<?=$p?>">-</td><td id="r-p_<?=$p?>">-</td><td id="x-p_<?=$p?>">-</td><td id="n-p_<?=$p?>">-</td><td id="m-p_<?=$p?>">-</td><td id="mm-p_<?=$p?>">-</td></tr>
 				<?php endforeach; ?>
 			</tbody>
 		</table>
-		<p class="help-block"><?=sprintf(gettext("Mbit/s is a rough estimate: the driver keeps no byte counters, so each packet is taken as %d bytes, the average of a full frame (%d) and an ACK (%d), which suits a one-way TCP transfer. The max column keeps the highest value until Reset counts. The measured figure is the iperf result."), XGS_EST_BYTES, XGS_FRAME_BYTES, XGS_ACK_BYTES)?></p>
+		<p class="help-block"><?=sprintf(gettext("Mbit/s is a rough estimate: the driver keeps no byte counters, so each packet is taken as %d bytes, the average of a full frame (%d) and an ACK (%d), which suits a one-way TCP transfer. The max column keeps the highest value until Reset counts. A port row counts what the host handled on that port, so it shows a flow before it is handed to the NPU; after the hand-over the flow is in the Offloaded row. The measured figure is the iperf result."), XGS_EST_BYTES, XGS_FRAME_BYTES, XGS_ACK_BYTES)?></p>
 	</div>
 </div>
 
@@ -594,7 +618,7 @@ include("head.inc");
 			if (!base || keys.some(function (k) { return !(k in base) || v[k] < base[k]; })) { base = v; }
 			keys.forEach(function (k) {
 				if (!(k in mx)) { mx[k] = 0; mn[k] = null; }
-				if (k === "off" || k === "no") { set("mm-" + k, (mx[k] * FRAME * 8 / 1e6).toFixed(0)); }
+				set("mm-" + k, (mx[k] * FRAME * 8 / 1e6).toFixed(0));
 				set("c-" + k, v[k] - base[k]);
 				if (prev && k in prev) {
 					var pps = Math.round((v[k] - prev[k]) / (v.t - prev.t));
@@ -604,7 +628,7 @@ include("head.inc");
 					if (pps > 0 && (mn[k] === null || pps < mn[k])) { mn[k] = pps; }
 					set("x-" + k, mx[k]);
 					set("n-" + k, mn[k] === null ? "-" : mn[k]);
-					if (k === "off" || k === "no") { set("m-" + k, (pps * FRAME * 8 / 1e6).toFixed(0)); }
+					set("m-" + k, (pps * FRAME * 8 / 1e6).toFixed(0));
 				}
 			});
 			if (prev) {

@@ -34,7 +34,7 @@ GPL-2.0-or-later</p>
 <ul>
 <li>Brings up the NPU front ports as pfSense interfaces (<code>octep0</code> to <code>octep11</code>): RX, TX, NAT.</li>
 <li>NPU flow offload (fast path), on at boot: up to 944 Mbit/s in iperf3 on the XGS 2300. Flows are handed to the NPU by hand for now (see the README).</li>
-<li>Web pages: NPU status, LAN bridge and updates. In the LAN bridge only the first ticked port carries clients for now; the other ports work as separate interfaces.</li>
+<li>Web pages: NPU status, LAN bridge (several ports as one LAN with one DHCP server; every ticked port carries clients) and updates.</li>
 <li>An uninstaller, and a boot guard for a missing NPU port.</li>
 </ul>
 <p>Test results: <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/Commissioning%20and%20Performance%20Results/README.md">commissioning and performance results</a>.</p>

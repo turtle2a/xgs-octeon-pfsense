@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# LAN bridge member ports, 15 Dec, bridge build (hw.xgs_octep.bridge_fwd), full rate.
+# Runs 15 to 20. The bridge's subnet is shown as 203.0.113.0/28, the bridge as 203.0.113.10.
+
+== before the bridge build: client on bridge Port 4 (octep3), address kept from the bridge's DHCP server
+$ ping -c 3 203.0.113.10
+3 packets transmitted, 0 received, 100% packet loss
+$ ping -c 3 -I 203.0.113.4 198.51.100.1
+3 packets transmitted, 0 received, 100% packet loss
+
+== after installing the bridge build and a restart
+$ dmesg | grep 'bridge:'
+octep0: bridge: NPU port opened to all addresses, rc 0
+octep0: bridge: forwarding mode layer 2, rc 0
+   ... the same two lines for octep2, 3, 4, 5, 7, 8, 9, 10 and 11 ...
+$ sysctl hw.xgs_octep.bridge_fwd
+hw.xgs_octep.bridge_fwd: 1
+
+== client on bridge Port 4 again
+$ ping -c 3 203.0.113.10
+3 packets transmitted, 3 received, 0% packet loss, rtt avg 0.238 ms
+$ ping -c 3 -I 203.0.113.4 198.51.100.1
+3 packets transmitted, 2 received (the first one lost)
+
+== run 15: flow from bridge Port 4
+$ sh tests/scripts/pf-flow-trace.sh 203.0.113.4 198.51.100.1 5201 20 3 octep3 octep1
+3  1888516  957  1886786  1887323  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  2047149  152234  1895783  1894677
+20  4674626  2779630  1895920  1894742
+xgs_octep0: ft: pf: 2 state(s) marked sloppy
+  verdict: PASS (NPU sustained to end)
+  npu: +2778673 wire-to-wire after add; flat 0s from +0s
+[  5]  18.00-19.00  sec  83.8 MBytes   703 Mbits/sec   52   3.48 MBytes
+[  5]  19.00-20.00  sec   111 MBytes   933 Mbits/sec    0   3.48 MBytes
+[  5]   0.00-50.00  sec  4.68 GBytes   804 Mbits/sec   52             sender
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== runs 16 to 19: the same client moved to bridge Ports 3, 6, 5 and 8
+run  port            verdict  wire-to-wire after add  iperf3 (50 s)             retransmits
+16   Port 3 octep2   PASS     +2774743                747 Mbit/s                1019
+17   Port 6 octep5   PASS     +2770225                not recorded              -
+18   Port 5 octep4   PASS     +2742892                869 Mbit/s                1
+19   Port 8 octep7   PASS     +2765324                908 Mbit/s                1
+Each: 2 state(s) marked sloppy, verify mismatches 0, state-mismatch 0 after the close.
+
+== run 20: two transfers at once
+# Port 7 (octep6, outside the bridge) to the server, handed to the NPU; bridge Port 6 to the appliance's own iperf3 server.
+$ sh tests/scripts/pf-flow-trace.sh 192.0.2.4 198.51.100.1
+3  47645866  35739049  11906362  11900104  ft_add: dev.xgs_octep.0.ft_add: 0 -> 0 (rc 0)
+4  47855853  35897464  11959980  11951676
+20  51326836  38522555  12805952  12797564
+  verdict: PASS (NPU sustained to end)
+  npu: +2783506 wire-to-wire after add; flat 0s from +0s
+
+client 192.0.2.4 -> 198.51.100.1 (on the NPU from second 8)
+[  5]   5.00-6.00   sec  27.5 MBytes   231 Mbits/sec    0   2.96 MBytes
+[  5]   8.00-9.00   sec   111 MBytes   933 Mbits/sec    0   3.19 MBytes
+[  5]   0.00-60.00  sec  6.03 GBytes   863 Mbits/sec   15             sender
+
+client 203.0.113.5 -> 203.0.113.10 (host path throughout)
+[  5]   4.00-5.00   sec  60.0 MBytes   503 Mbits/sec    0   3.43 MBytes
+[  5]  24.00-25.00  sec  88.8 MBytes   744 Mbits/sec    0   3.36 MBytes
+[  5]   0.00-60.00  sec  4.85 GBytes   694 Mbits/sec    1             sender
+
+$ pfctl -si | grep -i state-mismatch
+  state-mismatch                         0
+
+== status page after run 20 (highest estimates)
+Offloaded (NPU wire-to-wire)        max est. Mbit/s 1043
+octep5 (Port 6, bridge), host       max est. Mbit/s 818
+octep6 (Port 7, LAN), host          max est. Mbit/s 408
+octep7 (Port 8, bridge), host       max est. Mbit/s 811

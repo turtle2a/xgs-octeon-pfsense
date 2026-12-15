@@ -36,6 +36,7 @@
 #include <net/bpf.h>
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/if_private.h>
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/ethernet.h>
@@ -174,10 +175,15 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	NWA_MSG_TYPE_PORT_ATTR_GET		4
 #define	NWA_MSG_PORT_ATTR_MAC		3
 #define	NWA_MSG_PORT_ATTR_ALLMULTI	0x46
+#define	NWA_MSG_PORT_ATTR_PROMISC	0x45
 #define	XO_RPC_CMD_LIF_ADD	3
 #define	RPC_CMD_PPORT_UPDATE	5
 #define	XO_LIF_MTU		1500
+#define	XO_LIF_FWD_L2		1
 #define	XO_LIF_FWD_L3		2
+#define	XO_LIF_FWD_BOTH		3
+#define	XO_LIF_UPD_FWD		0x0004
+#define	XO_BRIDGE_TICKS		(10 * hz)
 #define	XO_LIF_PRIV_MASK_DF	1
 #define	XO_LIF_UPD_EVERY		0x00ff
 #define	XO_TX_TAG_LEN		66
@@ -313,6 +319,10 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_stage_ms, CTLFLAG_RWTUN, &xo_ft_stage_ms,
  * connection sloppy at the hand-over, as a rule's "keep state (sloppy)" would, for that
  * connection only.
  */
+static int xo_bridge_fwd = XO_LIF_FWD_L2;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, bridge_fwd, CTLFLAG_RWTUN, &xo_bridge_fwd, 0,
+    "ports that are members of a bridge: 0 leave closed, 1 open in layer-2 mode (default), "
+    "2 open and keep layer-3 mode, 3 open in both modes");
 static int xo_ft_pf_sloppy = 0;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_pf_sloppy, CTLFLAG_RWTUN, &xo_ft_pf_sloppy, 0,
     "mark pf's states of a connection handed to the NPU sloppy (0 off, default 0)");
@@ -425,6 +435,8 @@ struct xo_port {
 	uint16_t	tag;
 	uint8_t		iface;
 	uint8_t		mac[ETHER_ADDR_LEN];
+	uint8_t		fwd_have;
+	bool		prom_have;
 	bool		nm_on;
 	struct mtx	nm_lock;
 	struct mbufq	nm_rxq;
@@ -469,6 +481,8 @@ struct xo_softc {
 	struct timeout_task	rearm;
 	struct timeout_task	revive;
 	struct timeout_task	stage;
+	struct timeout_task	bridge;
+	bool			bridge_warned;
 	struct xo_softc		*msix_self[XO_RING_COUNT];
 	bus_size_t		bar0_len;
 	bus_size_t		bar2_len;
@@ -1615,6 +1629,9 @@ xo_if_ioctl(if_t ifp, u_long cmd, caddr_t data)
 			if_setdrvflagbits(ifp, IFF_DRV_RUNNING, 0);
 		else
 			if_setdrvflagbits(ifp, 0, IFF_DRV_RUNNING);
+		/* if_bridge sets promiscuous mode on a new member; the NPU is told from the task. */
+		if (!p->sc->stopping)
+			taskqueue_enqueue_timeout(p->sc->tq, &p->sc->bridge, imax(hz / 10, 1));
 		return (0);
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
@@ -1638,7 +1655,7 @@ xo_lif_update(struct xo_softc *sc, struct xo_port *p)
 	le32enc(lif, (uint32_t)p->iface << 12);
 	memcpy(lif + 4, p->mac, ETHER_ADDR_LEN);
 	le16enc(lif + 10, XO_LIF_MTU);
-	lif[12] = XO_LIF_FWD_L3;
+	lif[12] = p->fwd_have != 0 ? p->fwd_have : XO_LIF_FWD_L3;
 	lif[14] = XO_LIF_PRIV_MASK_DF;
 	le16enc(lif + 16, 0x000f);
 	err = xo_rpc_submit(sc, XO_RPC_CMD_LIF_ADD, lif, sizeof(lif));
@@ -2312,6 +2329,74 @@ xo_rx_task(void *arg, int pending __unused)
 		taskqueue_enqueue_timeout(sc->rxtq, &sc->rxpoll, XO_RX_TICKS);
 }
 
+/*
+ * A front port takes in broadcast and unicast for its own address only. A bridge member has to
+ * take in frames for the bridge's address as well, so for a member the port is set promiscuous
+ * and its LIF is taken out of layer-3 mode. Only bridge membership is followed: IFF_PROMISC
+ * from a capture (tcpdump) leaves the NPU as it is.
+ */
+static void
+xo_bridge_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+	u_int i, n;
+
+	if (sc->stopping)
+		return;
+	/* if_bridge is read from struct ifnet, whose layout belongs to one kernel version. */
+	if (osreldate != __FreeBSD_version) {
+		if (!sc->bridge_warned) {
+			sc->bridge_warned = true;
+			device_printf(sc->dev, "bridge: kernel %d differs from the build (%d), "
+			    "bridge member ports left closed\n", osreldate, __FreeBSD_version);
+		}
+		return;
+	}
+	n = atomic_load_acq_int(&sc->nports_if);
+	for (i = 0; sc->nwa_done && sc->rpc_ready && i < n; i++) {
+		struct xo_port *p = &sc->port[i];
+		uint8_t lif[18] = {}, fwd;
+		bool member;
+		int err;
+
+		if (p->ifp == NULL)
+			continue;
+		member = xo_bridge_fwd != 0 && ((struct ifnet *)p->ifp)->if_bridge != NULL;
+		fwd = !member ? XO_LIF_FWD_L3 :
+		    xo_bridge_fwd == XO_LIF_FWD_BOTH ? XO_LIF_FWD_BOTH :
+		    xo_bridge_fwd == XO_LIF_FWD_L3 ? XO_LIF_FWD_L3 : XO_LIF_FWD_L2;
+		if (p->fwd_have == 0)
+			p->fwd_have = XO_LIF_FWD_L3;
+		if (member == p->prom_have && fwd == p->fwd_have)
+			continue;
+		sx_xlock(&sc->lock);
+		if (member != p->prom_have) {
+			err = xo_nwa_set(sc, NWA_MSG_PORT_ATTR_PROMISC, p->tag, member ? 1 : 0);
+			if (err == 0)
+				p->prom_have = member;
+			if_printf(p->ifp, "bridge: NPU port %s, rc %d\n",
+			    member ? "opened to all addresses" : "closed to its own address", err);
+		}
+		if (fwd != p->fwd_have) {
+			le32enc(lif, (uint32_t)p->iface << 12);
+			memcpy(lif + 4, p->mac, ETHER_ADDR_LEN);
+			le16enc(lif + 10, XO_LIF_MTU);
+			lif[12] = fwd;
+			lif[14] = XO_LIF_PRIV_MASK_DF;
+			le16enc(lif + 16, XO_LIF_UPD_FWD);
+			err = xo_rpc_submit(sc, XO_RPC_CMD_LIF_ADD, lif, sizeof(lif));
+			if (err == 0)
+				p->fwd_have = fwd;
+			if_printf(p->ifp, "bridge: forwarding mode %s, rc %d\n",
+			    fwd == XO_LIF_FWD_L2 ? "layer 2" : fwd == XO_LIF_FWD_BOTH ? "both" :
+			    "layer 3", err);
+		}
+		sx_xunlock(&sc->lock);
+	}
+	if (!sc->stopping)
+		taskqueue_enqueue_timeout(sc->tq, &sc->bridge, XO_BRIDGE_TICKS);
+}
+
 static void
 xo_if_poll(struct xo_softc *sc)
 {
@@ -2328,6 +2413,7 @@ xo_if_poll(struct xo_softc *sc)
 		if (err == 0) {
 			sc->ifaces_done = true;
 			taskqueue_enqueue_timeout(sc->rxtq, &sc->rxpoll, XO_RX_TICKS);
+			taskqueue_enqueue_timeout(sc->tq, &sc->bridge, hz);
 		}
 	}
 }
@@ -3704,6 +3790,7 @@ xo_attach(device_t dev)
 	TIMEOUT_TASK_INIT(sc->tq, &sc->rearm, 0, xo_ft_rearm_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->revive, 0, xo_ft_revive_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->stage, 0, xo_ft_stage_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->bridge, 0, xo_bridge_task, sc);
 	sc->ft_stage_dir = -1;
 	if (xo_health_s > 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->health, xo_health_s * hz);
@@ -3751,6 +3838,8 @@ xo_detach(device_t dev)
 		taskqueue_drain_timeout(sc->tq, &sc->revive);
 	while (taskqueue_cancel_timeout(sc->tq, &sc->stage, NULL) != 0)
 		taskqueue_drain_timeout(sc->tq, &sc->stage);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->bridge, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->bridge);
 	taskqueue_free(sc->tq);
 	while (taskqueue_cancel_timeout(sc->rxtq, &sc->rxpoll, NULL) != 0)
 		taskqueue_drain_timeout(sc->rxtq, &sc->rxpoll);

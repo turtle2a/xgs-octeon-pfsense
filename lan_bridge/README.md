@@ -96,12 +96,16 @@ are never offered and never changed.
 
 ## Take care
 
-- **For now only the first ticked port carries clients.** Plug the client, or
-  the switch the clients are on, into the lowest-numbered ticked port. A
-  front port takes in only traffic addressed to itself, so the page gives
-  the bridge that port's address (and sets it again at each start-up). The
-  other ticked ports are in the bridge but drop traffic addressed to it,
-  until the driver can open them.
+- **Every ticked port carries clients.** The driver opens each bridge member
+  port to the bridge's clients (`hw.xgs_octep.bridge_fwd`, default 1; needs
+  the driver of 15 December 2026 or later). Tested on an XGS 2300 with
+  clients on Ports 3, 4, 5, 6 and 8. The page still gives the bridge the
+  first ticked port's address and sets it again at each start-up.
+- **One PC, one cable.** A PC with several adapters cabled to several bridge
+  ports, each with its own address on the bridge's subnet, does not work
+  reliably: the PC sends from one adapter whichever address is used, and the
+  replies go astray. Use one cable per PC, or bond or bridge the adapters on
+  the PC. This is the PC's networking, not a fault of the appliance.
 - The page keeps the last applied settings in
   `/usr/local/etc/xgs_lan_bridge.json`. The console menu's Assign Interfaces
   (option 1) drops every interface it is not told about, the bridge with

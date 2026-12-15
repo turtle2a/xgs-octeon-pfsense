@@ -60,11 +60,11 @@ The full list of appliances is in
 | `octep0..11` interfaces, RX, TX, ping, NAT | working (Port1 verified by capture) |
 | Firmware offload gate on at boot (`offload=1 fw_cfg=0x3`) | on, verified |
 | iperf through the firewall, no accel, 0 retries | OK (Task 5) |
-| Flow offload / acceleration | **working for one TCP flow added by hand**; `install.sh` turns the setting on, each flow is still handed over by hand: 99.7% or more of the packets forwarded by the NPU in fourteen runs, one of them from a client on the LAN bridge, 933 to 944 Mbit/s once on the NPU (927 Mbit/s averaged over 120 s, hand-over included) ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
+| Flow offload / acceleration | **working for one TCP flow added by hand**; `install.sh` turns the setting on, each flow is still handed over by hand: 99.7% or more of the packets forwarded by the NPU in nineteen runs, six of them from clients on LAN bridge ports, 933 to 944 Mbit/s once on the NPU (927 Mbit/s averaged over 120 s, hand-over included) ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
 | SFP cages / 10G ports | not tested (Task 7) |
 | Real link state and media on `octepN` | not yet (media is fixed, status always active) |
 | Status page `xgs_octep_status.php` | working: banners, flow indicators, pcap, iperf (Task 10; under test) |
-| LAN bridge page `xgs_lan_bridge.php` | working for clients on the first ticked port: bridge, address, DHCP server and firewall rule, also after a reboot (1.03-alpha; under test) |
+| LAN bridge page `xgs_lan_bridge.php` | working: bridge, address, DHCP server and firewall rule, also after a reboot. Every ticked port carries clients (tested on Ports 3, 4, 5, 6 and 8 of an XGS 2300, with flow hand-over from each) |
 
 ### Flow offload and pf
 
@@ -139,6 +139,7 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.ft_revive` | 1 | no | put a connection the NPU hands back at cut-in back in place |
 | `hw.xgs_octep.ft_delay_ms` | 3500 | `100` | hold before a hand-over starts (0: none; the tests used 100) |
 | `hw.xgs_octep.ft_pf_sloppy` | 0 | `1` | mark pf's states of the offloaded connection sloppy; set to 1 with flow offload (see Flow offload and pf) |
+| `hw.xgs_octep.bridge_fwd` | 1 | no | ports that are members of a bridge: 1 open them to the bridge's clients (layer-2 mode), 0 leave them closed (only the first port then carries clients), 2 and 3 other modes for testing |
 | `hw.amdiommu.enable` | 0 | no | AMD IOMMU driver (P1). Do not enable yet: with it on, the test box lost its SATA disk at boot (see CHANGELOG Task 11) |
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
@@ -371,9 +372,9 @@ interfaces `XGSLANP<n>` and the bridge as `XGSLAN`; there is nothing to set
 up in Interfaces > Assignments. Outbound NAT (in manual mode) and any
 further firewall rules are yours to add, as on any pfSense install.
 
-For now only the first ticked port carries clients: plug the client, or the
-switch the clients are on, into that port. Do not cable two ticked ports to
-the same switch (a loop). Details and limits:
+Every ticked port carries clients. Do not cable two ticked ports to the same
+switch (a loop), and do not give one PC several adapters on the bridge's
+subnet. Details and limits:
 [lan_bridge/README.md](lan_bridge/README.md).
 
 ### Quick offload check
@@ -501,7 +502,7 @@ install is tested on the XGS 2300 with pfSense CE 2.9.2 only.
 - Validate flow offload and acceleration (Task 6).
 - SFP cages and 10G ports (Task 7).
 - Real link polling and media on `octepN`.
-- LAN bridge: open the other member ports to clients (needs the driver to follow promiscuous mode), and spanning tree on the members.
+- LAN bridge: spanning tree on the members.
 - Fix the status page.
 - Vulnerability review (Task 8).
 

@@ -92,6 +92,15 @@ function xlb_list($path) {
 	return is_array($v) ? $v : array();
 }
 
+/* "octep3" -> "octep3 (Port 4)": the name on the fascia */
+function xlb_port_label($p) {
+	$n = (int)substr($p, 5);
+	if ($n <= 7) {
+		return $p . " (Port " . ($n + 1) . ")";
+	}
+	return $n <= 9 ? $p . " (F" . ($n - 7) . ")" : $p;
+}
+
 /* every octepN the system has, in port order */
 function xlb_ports() {
 	$ports = array();
@@ -346,10 +355,11 @@ function xlb_apply($ports, $addr, $prefix, $from, $to, $dhcp, &$msg) {
 		return false;
 	}
 	/*
-	 * A front port takes in only unicast frames addressed to itself, and this driver cannot yet
-	 * make it take the rest. So the bridge is given the first port's address: clients behind
-	 * that port reach the bridge. A new bridge gets a random address each time it is made, at
-	 * every start-up too, so the address is stored and set again at the end of each start-up.
+	 * A front port takes in only unicast frames addressed to itself until the driver opens it
+	 * as a bridge member (hw.xgs_octep.bridge_fwd). The bridge is given the first port's address,
+	 * so clients behind that port reach the bridge with an older driver too. A new bridge gets a
+	 * random address each time it is made, at every start-up too, so the address is stored and
+	 * set again at the end of each start-up.
 	 */
 	$mac = xlb_port_mac($ports[0]);
 	xlb_set("interfaces/" . $brkey, array("descr" => XLB_BR_DESCR, "if" => $brif, "enable" => "",
@@ -561,8 +571,8 @@ include("head.inc");
 	<?=gettext("Tick the NPU ports that should share one LAN. They become members of a bridge; the bridge has the address and the DHCP server, so a client on any ticked port gets an address. The WAN and the management port are not changed.")?>
 </div>
 
-<div class="alert alert-warning">
-	<?=gettext("For now only the first ticked port carries clients: plug the client, or the switch the clients are on, into that port. The other ticked ports are in the bridge but drop traffic addressed to it, until the driver can open them (planned with the acceleration driver).")?>
+<div class="alert alert-info">
+	<?=gettext("Every ticked port carries clients. Do not cable two ticked ports to the same switch (a loop), and use one cable per PC: a PC with several adapters on this LAN's subnet does not work reliably.")?>
 </div>
 
 <?php if ($lost): ?>
@@ -586,9 +596,9 @@ include("head.inc");
 					<td>
 <?php foreach ($all as $p): ?>
 <?php if (isset($taken[$p])): ?>
-						<label style="margin-right:14px;color:#999"><input type="checkbox" disabled> <?=htmlspecialchars($p)?> (<?=htmlspecialchars($taken[$p])?>)</label>
+						<label style="margin-right:14px;color:#999"><input type="checkbox" disabled> <?=htmlspecialchars(xlb_port_label($p))?>: <?=htmlspecialchars($taken[$p])?></label>
 <?php else: ?>
-						<label style="margin-right:14px"><input type="checkbox" name="ports[]" value="<?=htmlspecialchars($p)?>"<?=in_array($p, $f_ports, true) ? " checked" : ""?>> <?=htmlspecialchars($p)?></label>
+						<label style="margin-right:14px"><input type="checkbox" name="ports[]" value="<?=htmlspecialchars($p)?>"<?=in_array($p, $f_ports, true) ? " checked" : ""?>> <?=htmlspecialchars(xlb_port_label($p))?></label>
 <?php endif; ?>
 <?php endforeach; ?>
 <?php if (count($all) === 0): ?>
