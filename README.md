@@ -70,7 +70,7 @@ The full list of appliances is in
 
 pf does not see a connection's packets while the NPU forwards it, so with pf's normal state tracking it rejects them as out of sequence when the connection returns to the host or closes (`pfctl -si` counts them as state-mismatch). This only concerns flows that have been handed to the NPU.
 
-**The default install has flow offload enabled.** `install.sh` writes these three lines to `/boot/loader.conf.local`, and they are the settings the flow offload results in this repository were taken with:
+**The default install allows flow hand-over from boot; each flow is still handed to the NPU by hand.** `install.sh` writes these three lines to `/boot/loader.conf.local`, and they are the settings the flow offload results in this repository were taken with:
 
     hw.xgs_octep.ft="1"
     hw.xgs_octep.ft_delay_ms="100"
@@ -386,9 +386,9 @@ and the packets per second through the NPU and through the host for each
 sample, then a verdict. It only reads counters. Today it reports the host
 path: flow offload is not working yet (see Status).
 
-### NPU flow offload (on at boot)
+### NPU flow offload (allowed at boot, hand-over by hand)
 
-After `install.sh` and a reboot, flow offload is on at every boot. Nothing has to be set by hand:
+After `install.sh` and a reboot, the settings below are in place at every boot. They allow a flow to be handed to the NPU; they do not hand any flow over. Traffic is forwarded by the host until you hand a flow over:
 
 | At boot | Set by | Check |
 |---|---|---|

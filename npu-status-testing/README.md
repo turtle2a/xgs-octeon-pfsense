@@ -19,7 +19,7 @@ All inputs are validated (names, IP addresses, ranges) and POSTs carry the pfSen
 
 ## Handing a flow to the NPU
 
-The page shows where the traffic goes; it does not hand flows over. With flow offload on at boot (`install.sh` sets `hw.xgs_octep.ft="1"` in `/boot/loader.conf.local`), start a TCP transfer through the firewall and then, as root:
+The page shows where the traffic goes; it does not hand flows over. With flow hand-over allowed at boot (`install.sh` sets `hw.xgs_octep.ft="1"` in `/boot/loader.conf.local`), start a TCP transfer through the firewall and then, as root:
 
     /sbin/sysctl dev.xgs_octep.0.ft_add=1     # hand the busiest running TCP flow to the NPU
     /sbin/sysctl dev.xgs_octep.0.ft_del=1     # take it back

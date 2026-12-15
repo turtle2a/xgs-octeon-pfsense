@@ -25,7 +25,7 @@ li{margin:.6rem 0}ul{padding-left:1.3rem}.note{margin:1rem 0}table{margin:1rem 0
 <h1>OCTEP driver and installer for pfSense CE on OCTEON TX XGS appliances</h1>
 <p>Run pfSense CE on OCTEON TX network appliances. The project provides the FreeBSD
 <strong>xgs_octep</strong> kernel driver, an installer and web pages for the tested
-<strong>Sophos XGS 2300</strong>, with NPU flow offload (fast path) on at boot.</p>
+<strong>Sophos XGS 2300</strong>, with NPU flow offload (fast path) for flows handed over by hand.</p>
 <p><a href="https://turtle2a.github.io/">All projects</a> &middot; <a href="https://github.com/turtle2a/xgs-octeon-pfsense">Source on GitHub</a> &middot;
 GPL-2.0-or-later</p>
 </header>
@@ -33,7 +33,7 @@ GPL-2.0-or-later</p>
 <h2>What it does</h2>
 <ul>
 <li>Brings up the NPU front ports as pfSense interfaces (<code>octep0</code> to <code>octep11</code>): RX, TX, NAT.</li>
-<li>NPU flow offload (fast path), on at boot: up to 944 Mbit/s in iperf3 on the XGS 2300. Flows are handed to the NPU by hand for now (see the README).</li>
+<li>NPU flow offload (fast path): up to 944 Mbit/s in iperf3 on the XGS 2300 for a flow handed to the NPU by hand (see the README). Automatic hand-over is not done yet; until a flow is handed over, the host forwards it.</li>
 <li>Web pages: NPU status, LAN bridge (several ports as one LAN with one DHCP server; every ticked port carries clients) and updates.</li>
 <li>An uninstaller, and a boot guard for a missing NPU port.</li>
 </ul>
