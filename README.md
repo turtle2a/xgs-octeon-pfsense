@@ -499,11 +499,11 @@ install is tested on the XGS 2300 with pfSense CE 2.9.2 only.
 
 - Configure NAT, firewall and routing as on any pfSense install. The driver
   only provides the interfaces.
-- Validate flow offload and acceleration (Task 6).
+- Flow offload: hand new connections to the NPU automatically (today one flow, by hand); more than one flow on the NPU at once; the retransmits in the second of the hand-over.
 - SFP cages and 10G ports (Task 7).
 - Real link polling and media on `octepN`.
-- LAN bridge: spanning tree on the members.
-- Fix the status page.
+- LAN bridge: spanning tree on the members; rerun bridge Port 1 on the current driver.
+- Host path: two speeds for the same transfer (about 370 and about 730 Mbit/s), not explained.
 - Vulnerability review (Task 8).
 
 ## License
