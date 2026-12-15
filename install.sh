@@ -5,7 +5,15 @@
 set -eu
 TOP=$(cd "$(dirname "$0")" && pwd)
 
-sh "${TOP}/driver/install.sh" --boot
+# install.sh          module, boot settings, pages
+# install.sh --flow   the same, and the flow offload settings in /boot/loader.conf.local
+FLOW=
+case "${1:-}" in
+'') ;;
+--flow) FLOW=--flow ;;
+*) echo "usage: install.sh [--flow]" >&2; exit 2 ;;
+esac
+sh "${TOP}/driver/install.sh" --boot ${FLOW}
 install -m 0555 "${TOP}/rc.d/xgs_octep" /usr/local/etc/rc.d/xgs_octep
 echo "boot hook installed: /usr/local/etc/rc.d/xgs_octep"
 install -m 0644 "${TOP}/npu-status-testing/xgs_octep_status.php" /usr/local/www/xgs_octep_status.php

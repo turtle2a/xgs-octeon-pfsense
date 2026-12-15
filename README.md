@@ -76,6 +76,12 @@ The flow offload results in this repository were taken with these lines in `/boo
     hw.xgs_octep.ft_delay_ms="100"
     hw.xgs_octep.ft_pf_sloppy="1"
 
+`/bin/sh ./install.sh --flow` adds them for you (it copies the file first); a plain `install.sh` does not. They take effect at the next boot. Until then `sysctl dev.xgs_octep.0.ft_add=1` answers "Operation not permitted", which means `hw.xgs_octep.ft` is 0; to turn the three on without a reboot:
+
+    sysctl hw.xgs_octep.ft=1 hw.xgs_octep.ft_delay_ms=100 hw.xgs_octep.ft_pf_sloppy=1
+
+To test one flow: start a TCP transfer through the firewall, then `sh tests/scripts/pf-flow-trace.sh <client address> <server address>`.
+
 `ft_pf_sloppy` deals with pf: at the hand-over the driver marks pf's two states of that one connection sloppy, as a rule's `keep state (sloppy)` would. No firewall rule is changed and other connections keep pf's normal checking. Tested on an XGS 2300: both states marked, the connection closed while on the NPU, no state-mismatch. It can also be set at run time (`sysctl hw.xgs_octep.ft_pf_sloppy=1`).
 
 - **To opt out:** remove the `ft_pf_sloppy` line (the driver default is 0). pf then rejects the packets of an offloaded connection when it returns to the host or closes.
@@ -128,11 +134,11 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.portup` | 1 | no | raise every NPU port |
 | `hw.xgs_octep.ifaces` | 0 | `1` | create `octepN` interfaces and receive |
 | `hw.xgs_octep.tx` | 0 | `1` | transmit from `octepN` |
-| `hw.xgs_octep.ft` | 0 | no | allow handing one TCP flow to the NPU by hand (`sysctl dev.xgs_octep.0.ft_add=1`, release with `ft_del=1`) |
+| `hw.xgs_octep.ft` | 0 | with `--flow` | allow handing one TCP flow to the NPU by hand (`sysctl dev.xgs_octep.0.ft_add=1`, release with `ft_del=1`) |
 | `hw.xgs_octep.ft_stage_ms` | 100 | no | gap between attaching the data direction of a flow and the other direction (0: both at once) |
 | `hw.xgs_octep.ft_revive` | 1 | no | put a connection the NPU hands back at cut-in back in place |
-| `hw.xgs_octep.ft_delay_ms` | 3500 | no | hold before a hand-over starts (0: none; the tests used 100) |
-| `hw.xgs_octep.ft_pf_sloppy` | 0 | no | mark pf's states of the offloaded connection sloppy; set to 1 with flow offload (see Flow offload and pf) |
+| `hw.xgs_octep.ft_delay_ms` | 3500 | with `--flow` | hold before a hand-over starts (0: none; the tests used 100) |
+| `hw.xgs_octep.ft_pf_sloppy` | 0 | with `--flow` | mark pf's states of the offloaded connection sloppy; set to 1 with flow offload (see Flow offload and pf) |
 | `hw.amdiommu.enable` | 0 | no | AMD IOMMU driver (P1). Do not enable yet: with it on, the test box lost its SATA disk at boot (see CHANGELOG Task 11) |
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
@@ -316,7 +322,7 @@ or by hand:
 
 or open the **Updates** page, `https://<firewall>/xgs_repo_update.php`, and update from there. If the folder refuses to update because files were changed by hand, `repo-update.sh --force` sets those files aside (`git stash`, nothing is deleted) and then updates.
 
-The update says whether a reboot is recommended. When the driver module has changed, the old module stays loaded until the reboot. Loader settings in `/boot/loader.conf.local` that `install.sh` does not set (the flow offload lines, for example) are yours to add; see Loader tunables.
+The update says whether a reboot is recommended. When the driver module has changed, the old module stays loaded until the reboot. `install.sh` does not add the flow offload lines to `/boot/loader.conf.local`, and `uninstall.sh` removes them; `/bin/sh ./install.sh --flow` adds them.
 
 ### Verify
 

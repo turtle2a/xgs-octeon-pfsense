@@ -5,8 +5,18 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(dirname "${HERE}")
+# --boot  also write the boot settings to /boot/loader.conf.local
+# --flow  with --boot: also add the flow offload settings (see README, Flow offload and pf)
 BOOT=0
-[ "${1:-}" = "--boot" ] && BOOT=1
+FLOW=0
+for a in "$@"; do
+	case "$a" in
+	--boot) BOOT=1 ;;
+	--flow) FLOW=1 ;;
+	*) echo "usage: install.sh [--boot] [--flow]" >&2; exit 2 ;;
+	esac
+done
+[ "${FLOW}" -eq 0 ] || [ "${BOOT}" -eq 1 ] || { echo "--flow needs --boot" >&2; exit 2; }
 
 if [ -z "${SYSDIR:-}" ]; then
 	for d in "${TOP}"/src/*/sys; do
@@ -65,6 +75,15 @@ if [ "${BOOT}" -eq 1 ]; then
 	grep -q '^hw.xgs_octep.autostart=' "${LC}" || echo 'hw.xgs_octep.autostart="1"' >> "${LC}"
 	grep -q '^hw.xgs_octep.ifaces=' "${LC}" || echo 'hw.xgs_octep.ifaces="1"' >> "${LC}"
 	grep -q '^hw.xgs_octep.tx=' "${LC}" || echo 'hw.xgs_octep.tx="1"' >> "${LC}"
+	if [ "${FLOW}" -eq 1 ]; then
+		cp -p "${LC}" "${LC}.xgs-flow-$(date +%Y%m%d-%H%M%S)"
+		grep -q '^hw.xgs_octep.ft=' "${LC}" || echo 'hw.xgs_octep.ft="1"' >> "${LC}"
+		grep -q '^hw.xgs_octep.ft_delay_ms=' "${LC}" || echo 'hw.xgs_octep.ft_delay_ms="100"' >> "${LC}"
+		grep -q '^hw.xgs_octep.ft_pf_sloppy=' "${LC}" || echo 'hw.xgs_octep.ft_pf_sloppy="1"' >> "${LC}"
+		echo "flow offload settings are in ${LC}; they take effect at the next boot"
+	elif ! grep -q '^hw.xgs_octep.ft=' "${LC}"; then
+		echo "flow offload is off (no hw.xgs_octep.ft line in ${LC}); to turn it on: sh install.sh --flow, then reboot"
+	fi
 fi
 
 echo "loaded. The NPU can take minutes after boot to answer; check with:"
