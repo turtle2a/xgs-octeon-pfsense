@@ -60,7 +60,7 @@ The full list of appliances is in
 | `octep0..11` interfaces, RX, TX, ping, NAT | working (Port1 verified by capture) |
 | Firmware offload gate on at boot (`offload=1 fw_cfg=0x3`) | on, verified |
 | iperf through the firewall, no accel, 0 retries | OK (Task 5) |
-| Flow offload / acceleration | **working for one TCP flow added by hand**; `install.sh` turns the setting on, each flow is still handed over by hand: 99.7% or more of the packets forwarded by the NPU in twelve runs, 927 Mbit/s over 120 s ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
+| Flow offload / acceleration | **working for one TCP flow added by hand**; `install.sh` turns the setting on, each flow is still handed over by hand: 99.7% or more of the packets forwarded by the NPU in twelve runs, 933 to 944 Mbit/s once on the NPU (927 Mbit/s averaged over 120 s, hand-over included) ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
 | SFP cages / 10G ports | not tested (Task 7) |
 | Real link state and media on `octepN` | not yet (media is fixed, status always active) |
 | Status page `xgs_octep_status.php` | working: banners, flow indicators, pcap, iperf (Task 10; under test) |
