@@ -25,6 +25,7 @@ td,th{border:1px solid #ccc;padding:.35em .6em;text-align:left}
 network processor (PCI <code>177d:a300</code>) in the Sophos XGS 2300. It lets
 pfSense CE use the front ports as <code>octepN</code> interfaces. The driver is
 rewritten from our own Linux OCTEP driver and is licensed under the GNU General Public License v2.0 (GPL-2.0-or-later).</p>
+<p><strong>Firewall acceleration:</strong> the NPU forwards a flow itself (fast path) once it is handed over; hand-over is by hand for now.</p>
 <p><a href="https://turtle2a.github.io/">All projects</a> &middot; <a href="https://github.com/turtle2a/xgs-octeon-pfsense">Source, install guide on GitHub</a>
 &middot; License: <a href="https://github.com/turtle2a/xgs-octeon-pfsense/blob/main/LICENSE">GNU General Public License v2.0</a></p>
 <pre>git clone https://github.com/turtle2a/xgs-octeon-pfsense.git</pre>
