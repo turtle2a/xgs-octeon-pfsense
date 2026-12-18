@@ -164,7 +164,7 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_RX_FLOW_REV_SHIFT	25
 #define	XO_RX_FLOW_REV_MASK	0x3fU
 #define	XO_RX_FLOW_VALID	0x80000000U
-#define	XO_FLOW_MAX		48
+#define	XO_FLOW_MAX		128
 #define	XO_FLOW_HDR_MAX		128
 #define	XO_RX_BUDGET		128
 #define	XO_RX_TICKS		howmany(hz, 500)
@@ -237,7 +237,7 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	RPC_CMD_CONN_RECLAIM_FP	16
 #define	RPC_CMD_LO_CONN_READ	38
 #define	RPC_CMD_LO_MFLOW_READ	40
-#define	XO_FT_SLOTS		8
+#define	XO_FT_SLOTS		32
 #define	XO_FT_CONN_BASE		10000
 #define	XO_FT_NHOP_BASE		100
 #define	XO_FT_NWA_IFACE_BASE	0
@@ -3500,8 +3500,9 @@ xo_pf_pair_ok(const struct xo_ft_slot *a, const struct xo_ft_slot *b)
 		xo_pf_find = (xo_pf_find_t *)sym;
 	}
 	CURVNET_SET(vnet0);
-	for (d = 0; d < 2 && ok != 1; d++) {
-		for (order = 0; order < 2 && ok != 1; order++) {
+	/* the reply tuple is one state's key: the first state found decides */
+	for (d = 0; d < 2 && ok == -1; d++) {
+		for (order = 0; order < 2 && ok == -1; order++) {
 			bzero(&key, sizeof(key));
 			key.af = AF_INET;
 			key.proto = IPPROTO_TCP;
