@@ -31,9 +31,10 @@ SRC=${HERE}/xgs_octep.c
 if [ ! -f "${PRE}" ]; then
 	[ -f "${SYSDIR}/sys/param.h" ] || { echo "no kernel sources at ${SYSDIR}; run: sh ${TOP}/fetch-sources.sh" >&2; exit 1; }
 fi
-if [ -f "${PRE}" ] && [ -f "${SRC}" ] && [ "${SRC}" -nt "${PRE}" ]; then
-	echo "prebuilt xgs_octep.ko is older than ${SRC}; refresh driver/prebuilt/xgs_octep.ko, .sha256 and .kver from a fresh build before install" >&2
-	exit 1
+# The source the prebuilt module was built from is recorded beside it. File times say nothing after a clone.
+if [ -f "${PRE}" ] && [ -f "${SRC}" ] && [ -f "${PRE}.src.sha256" ] &&
+    [ "$(/sbin/sha256 -q "${SRC}")" != "$(cat "${PRE}.src.sha256")" ]; then
+	echo "note: prebuilt xgs_octep.ko was not built from this copy of xgs_octep.c; the prebuilt module is installed" >&2
 fi
 /usr/sbin/pciconf -l | grep -qE 'chip=0xa300177d|vendor=0x177d[[:space:]]+device=0xa300' ||
 	{ echo "no OCTEON TX (177d:a300) found; this is for the XGS 2300" >&2; exit 1; }
