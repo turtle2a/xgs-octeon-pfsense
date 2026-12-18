@@ -311,6 +311,9 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_delay_ms, CTLFLAG_RWTUN, &xo_ft_delay_ms,
 static int xo_ft_revive = 1;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_revive, CTLFLAG_RWTUN, &xo_ft_revive, 0,
     "put a connection the NPU gave back for repeated segments back to valid (0 off, default 1)");
+static int xo_ft_close_release = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_close_release, CTLFLAG_RWTUN, &xo_ft_close_release, 0,
+    "release a slot when the NPU hands its connection back and a FIN or RST was seen (0 off, default 1)");
 static int xo_ft_gb_hold_seen = XO_FT_GB_HOLD_SEEN_DEF;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_gb_hold_seen, CTLFLAG_RWTUN, &xo_ft_gb_hold_seen, 0,
     "keep a 0x80500001 connection from auto-release for this many revive checks (default 8)");
@@ -485,6 +488,7 @@ struct xo_ft_slot {
 	int		first_seen;
 	int		last_seen;
 	int		tuple_since;
+	bool		fin;
 	uint8_t		proto;
 	uint8_t		src[4];
 	uint8_t		dst[4];
@@ -647,6 +651,7 @@ struct xo_softc {
 	uint32_t		ft_auto_released;
 	uint32_t		ft_auto_failed;
 	uint32_t		ft_pair_refused;
+	uint32_t		ft_closed;
 	uint32_t		ft_last_slot;
 	uint32_t		ft_last_conn;
 	int			ft_last_err;
@@ -2231,6 +2236,9 @@ xo_flow_tuple(const uint8_t *f, uint32_t len, struct xo_ft_slot *t)
 		t->sport = be16dec(f + l4);
 		t->dport = be16dec(f + l4 + 2);
 	}
+	/* FIN or RST: the connection is closing */
+	if (t->proto == 6 && len >= l4 + 14 && ip_len >= ihl + 14)
+		t->fin = (f[l4 + 13] & 0x05) != 0;
 	return (true);
 }
 
@@ -2303,7 +2311,10 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 		e->tuple_since = ticks;
 		e->frames = 0;
 		e->bytes = 0;
+		e->fin = false;
 	}
+	if (t.fin)
+		e->fin = true;
 	e->frames++;
 	e->bytes += frame_len;
 	e->seq = ++sc->flow_seq;
@@ -3292,7 +3303,7 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 		int a_min_frames, a_warm_ms;
 
 		xo_ft_pick_thresholds(a, &a_min_frames, &a_warm_ms);
-		if (!a->used || !a->tuple_valid || a->proto != 6 ||
+		if (!a->used || !a->tuple_valid || a->proto != 6 || a->fin ||
 		    a->frames < (uint64_t)a_min_frames ||
 		    (a_warm_ms > 0 && xo_ft_tuple_age_ms(a) < a_warm_ms) ||
 		    (xo_ft_auto_nat_stable_ms > 0 &&
@@ -3304,7 +3315,7 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 			int b_min_frames, b_warm_ms;
 
 			xo_ft_pick_thresholds(b, &b_min_frames, &b_warm_ms);
-			if (j == i || !b->used || !b->tuple_valid || b->proto != 6 ||
+			if (j == i || !b->used || !b->tuple_valid || b->proto != 6 || b->fin ||
 			    b->frames < (uint64_t)b_min_frames ||
 			    (b_warm_ms > 0 && xo_ft_tuple_age_ms(b) < b_warm_ms) ||
 			    (xo_ft_auto_nat_stable_ms > 0 &&
@@ -3381,6 +3392,27 @@ xo_ft_pair_idle(struct xo_softc *sc, uint32_t slot, int idle_ms)
 	}
 	mtx_unlock(&sc->flow_lock);
 	return (!seen[0] && !seen[1]);
+}
+
+/* True when the host saw a FIN or RST on either direction of the slot's connection. */
+static bool
+xo_ft_pair_closed(struct xo_softc *sc, uint32_t slot)
+{
+	bool closed = false;
+	uint32_t i, d;
+
+	mtx_lock(&sc->flow_lock);
+	for (i = 0; i < XO_FLOW_MAX && !closed; i++) {
+		const struct xo_ft_slot *e = &sc->flow[i];
+
+		if (!e->used || !e->fin)
+			continue;
+		for (d = 0; d < 2; d++)
+			if (e->id == sc->ft_id[slot][d] && e->rev == sc->ft_rev[slot][d])
+				closed = true;
+	}
+	mtx_unlock(&sc->flow_lock);
+	return (closed);
 }
 
 /* pf's lookup, found by name so the module loads whether or not pf is there. */
@@ -3736,7 +3768,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	sbuf_printf(&sb, "conn_used=%u conn_total=%u nhop_used=%u nhop_total=%u programmed=%u failed=%u "
 	    "fail_nhop0=%u fail_nhop1=%u fail_flow_create=%u fail_verify=%u fail_other=%u "
 	    "last_fail_step=%s last_fail_slot=%u last_fail_conn=%u last_fail_err=%d "
-	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u "
+	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u "
 	    "ft=%d ft_auto=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
 	    used, sc->plat_known ? sc->plat_conn : 0, used * 2,
 	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed,
@@ -3744,7 +3776,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	    sc->ft_fail_other, sc->ft_last_step, sc->ft_last_slot, sc->ft_last_conn, sc->ft_last_err,
 	    sc->ft_reclaimed,
 	    sc->ft_revived, sc->ft_auto_added, sc->ft_auto_released, sc->ft_auto_failed,
-	    sc->ft_pair_refused, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
+	    sc->ft_pair_refused, sc->ft_closed, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
 	}
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
@@ -3928,6 +3960,15 @@ xo_ft_revive_task(void *arg, int pending __unused)
 			    (le32dec(entry) >> 30) == XO_FT_CONN_PENDING) {
 				flags = le32dec(entry);
 				retrans = entry[XO_FT_CONN_AT_RETRANS];
+				if (xo_ft_close_release != 0 && xo_ft_pair_closed(sc, slot)) {
+					xo_ft_teardown(sc, slot);
+					sc->ft_auto_released++;
+					sc->ft_closed++;
+					device_printf(sc->dev,
+					    "ft: slot %u conn %u closed by its ends, released\n",
+					    slot, conn);
+					continue;
+				}
 				state_revive = flags == XO_FT_STATE_GIVEN_BACK;
 				if (((flags & 0xffff) == XO_FT_CONN_REV &&
 				    retrans >= XO_FT_MAX_RETRANS) || state_revive) {
