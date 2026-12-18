@@ -652,6 +652,7 @@ struct xo_softc {
 	uint32_t		ft_auto_failed;
 	uint32_t		ft_pair_refused;
 	uint32_t		ft_closed;
+	uint32_t		ft_reident;
 	uint32_t		ft_last_slot;
 	uint32_t		ft_last_conn;
 	int			ft_last_err;
@@ -3768,7 +3769,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	sbuf_printf(&sb, "conn_used=%u conn_total=%u nhop_used=%u nhop_total=%u programmed=%u failed=%u "
 	    "fail_nhop0=%u fail_nhop1=%u fail_flow_create=%u fail_verify=%u fail_other=%u "
 	    "last_fail_step=%s last_fail_slot=%u last_fail_conn=%u last_fail_err=%d "
-	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u "
+	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u replaced=%u "
 	    "ft=%d ft_auto=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
 	    used, sc->plat_known ? sc->plat_conn : 0, used * 2,
 	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed,
@@ -3776,7 +3777,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	    sc->ft_fail_other, sc->ft_last_step, sc->ft_last_slot, sc->ft_last_conn, sc->ft_last_err,
 	    sc->ft_reclaimed,
 	    sc->ft_revived, sc->ft_auto_added, sc->ft_auto_released, sc->ft_auto_failed,
-	    sc->ft_pair_refused, sc->ft_closed, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
+	    sc->ft_pair_refused, sc->ft_closed, sc->ft_reident, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
 	}
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
@@ -4001,6 +4002,27 @@ xo_ft_revive_task(void *arg, int pending __unused)
 		taskqueue_enqueue_timeout(sc->tq, &sc->revive, next);
 }
 
+/*
+ * The slot that already carries this connection under other flow ids, or -1. The NPU gives a
+ * connection new ids when it returns to the host path, so the ids alone do not show it.
+ */
+static int
+xo_ft_slot_same_conn(struct xo_softc *sc, const struct xo_ft_slot *a)
+{
+	const uint8_t *nat;
+	uint32_t slot;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		if (!sc->ft_used[slot])
+			continue;
+		nat = sc->ft_fc[slot] + XO_FT_FLOW_OFF_NAT;
+		if (memcmp(nat, a->src, 4) == 0 && memcmp(nat + 4, a->dst, 4) == 0 &&
+		    be16dec(nat + 16) == a->dport && be16dec(nat + 18) == a->sport)
+			return ((int)slot);
+	}
+	return (-1);
+}
+
 static void
 xo_ft_auto_task(void *arg, int pending __unused)
 {
@@ -4053,6 +4075,20 @@ xo_ft_auto_task(void *arg, int pending __unused)
 				device_printf(sc->dev, "ft: auto released slot %u conn %u, stale >= %d ms\n",
 				    slot, XO_FT_CONN_AT(slot), xo_ft_auto_stale_ms);
 			}
+		}
+		/* a connection back on the host path under new ids: its old slot forwards nothing */
+		while (xo_ft_pick(sc, &cand_a, &cand_b) &&
+		    (victim = xo_ft_slot_same_conn(sc, &cand_a)) >= 0) {
+			xo_ft_teardown(sc, (uint32_t)victim);
+			sc->ft_auto_released++;
+			sc->ft_reident++;
+			device_printf(sc->dev,
+			    "ft: slot %d conn %u is back on the host path as ids %u/%u, replacing\n",
+			    victim, XO_FT_CONN_AT(victim), cand_a.id, cand_b.id);
+			if (xo_ft_add(sc, (uint32_t)victim) == 0)
+				sc->ft_auto_added++;
+			else
+				break;
 		}
 		if (xo_ft_auto_rotate_ms > 0 && xo_ft_used_count(sc) >= XO_FT_SLOTS &&
 		    xo_ft_pick(sc, &cand_a, &cand_b)) {
