@@ -7,13 +7,29 @@ TOP=$(cd "$(dirname "$0")" && pwd)
 
 # install.sh            module, boot settings (flow offload settings included), pages
 # install.sh --no-flow  the same, without the flow offload settings in /boot/loader.conf.local
+# install.sh --no-tune  the same, without the four pfSense performance settings in /boot/loader.conf.local
 FLOW=
-case "${1:-}" in
-'' | --flow) ;;
---no-flow) FLOW=--no-flow ;;
-*) echo "usage: install.sh [--no-flow]" >&2; exit 2 ;;
-esac
-sh "${TOP}/driver/install.sh" --boot ${FLOW}
+TUNE=
+for a in "$@"; do
+	case "$a" in
+	--flow) ;;
+	--no-flow) FLOW=--no-flow ;;
+	--no-tune) TUNE=--no-tune ;;
+	*) echo "usage: install.sh [--no-flow] [--no-tune]" >&2; exit 2 ;;
+	esac
+done
+sh "${TOP}/driver/install.sh" --boot ${FLOW} ${TUNE}
+# The pfSense System Tunables the results were taken with (see README). One already set is kept.
+PHP=/usr/local/bin/php
+if [ -n "${TUNE}" ]; then
+	echo "System Tunables left as they are (--no-tune)"
+elif [ ! -x "${PHP}" ] || [ ! -f /etc/inc/config.inc ]; then
+	echo "WARNING: cannot set the System Tunables (php or pfSense's config.inc missing); see README"
+else
+	"${PHP}" -f "${TOP}/install_tunables.php" || echo "WARNING: the System Tunables were not set; see README"
+	echo "performance settings: back up the pfSense configuration (Diagnostics > Backup & Restore) if you have not;"
+	echo "  to change them: System > Advanced > System Tunables (description \"XGS performance\") and /boot/loader.conf.local; see README"
+fi
 install -m 0555 "${TOP}/rc.d/xgs_octep" /usr/local/etc/rc.d/xgs_octep
 echo "boot hook installed: /usr/local/etc/rc.d/xgs_octep"
 install -m 0644 "${TOP}/npu-status-testing/xgs_octep_status.php" /usr/local/www/xgs_octep_status.php
