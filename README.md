@@ -163,7 +163,7 @@ NPU is ready (1 to 3 minutes).
 
 These settings are recommended for best performance. They were in use for the flow offload results in this repository, the high-load runs with up to 32 parallel streams among them, on an appliance with no IDS running. The driver works without them. `install.sh` sets them all: the System Tunables in the pfSense configuration and the four boot lines in `/boot/loader.conf.local`. One that is already set is kept, `install.sh --no-tune` leaves them all out, and the uninstall takes out the System Tunables it added (the four boot lines stay in `/boot/loader.conf.local`; delete them by hand if you do not want them). They act on traffic the host handles, which is a connection's first second or two before it is handed to the NPU, and any connection that is not offloaded.
 
-**If you do not want them:** back up the pfSense configuration first (Diagnostics > Backup & Restore), then either install with `install.sh --no-tune`, or change them afterwards. The System Tunables are edited or deleted one by one under System > Advanced > System Tunables (the ones the install added carry the description "XGS performance"); the boot lines are edited or deleted in `/boot/loader.conf.local` and take effect at the next boot. The install saves a copy of `/boot/loader.conf.local` before it adds lines, and pfSense keeps the earlier configuration under Diagnostics > Backup & Restore > Config History.
+**Back up the pfSense configuration before every install and every update** (Diagnostics > Backup & Restore). An install or an update sets these settings again when one is missing. **If you do not want them,** restore your backup after the install or update (Diagnostics > Backup & Restore > Restore), or install with `install.sh --no-tune`, or change them afterwards. The System Tunables are edited or deleted one by one under System > Advanced > System Tunables (the ones the install added carry the description "XGS performance"); the boot lines are edited or deleted in `/boot/loader.conf.local` and take effect at the next boot. The install saves a copy of `/boot/loader.conf.local` before it adds lines, and pfSense keeps the earlier configuration under Diagnostics > Backup & Restore > Config History.
 
 System Tunables (shown under System > Advanced > System Tunables, with the description "XGS performance"):
 
@@ -354,6 +354,8 @@ is expected when updating, since the old module is still loaded. Reboot to run
 the new one. The NPU can take 1 to 3 minutes after boot to answer.
 
 ### Updating an existing install
+
+Back up the pfSense configuration first (Diagnostics > Backup & Restore). An update reruns the install, which sets the recommended pfSense tunables again; restore your backup afterwards if you keep your own values.
 
 The project folder on the firewall has to be a `git clone` (see Installation). As root, in that folder, one of:
 

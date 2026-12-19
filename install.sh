@@ -27,8 +27,9 @@ elif [ ! -x "${PHP}" ] || [ ! -f /etc/inc/config.inc ]; then
 	echo "WARNING: cannot set the System Tunables (php or pfSense's config.inc missing); see README"
 else
 	"${PHP}" -f "${TOP}/install_tunables.php" || echo "WARNING: the System Tunables were not set; see README"
-	echo "performance settings: back up the pfSense configuration (Diagnostics > Backup & Restore) if you have not;"
-	echo "  to change them: System > Advanced > System Tunables (description \"XGS performance\") and /boot/loader.conf.local; see README"
+	echo "performance settings: back up the pfSense configuration before each install or update (Diagnostics > Backup & Restore);"
+	echo "  to keep your own values restore that backup afterwards, or change them under System > Advanced > System Tunables"
+	echo "  (description \"XGS performance\") and in /boot/loader.conf.local; see README"
 fi
 install -m 0555 "${TOP}/rc.d/xgs_octep" /usr/local/etc/rc.d/xgs_octep
 echo "boot hook installed: /usr/local/etc/rc.d/xgs_octep"
