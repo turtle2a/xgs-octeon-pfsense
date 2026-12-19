@@ -117,7 +117,22 @@ if [ "${BOOT}" -eq 1 ]; then
 			echo "performance settings added to ${LC}; they take effect at the next boot (--no-tune leaves them out)"
 		fi
 	else
-		echo "performance settings left out (--no-tune)"
+		# no-tune also takes out the boot lines a tuned install wrote: same name and same value
+		REMOVED=0
+		for kv in 'net.isr.maxthreads="-1"' 'net.isr.defaultqlimit="2048"' 'net.inet.tcp.soreceive_stream="1"' 'net.inet.tcp.syncache.bucketlimit="100"'; do
+			if grep -q -x -F "${kv}" "${LC}"; then
+				[ "${REMOVED}" -eq 1 ] || cp -p "${LC}" "${LC}.xgs-tune-$(date +%Y%m%d-%H%M%S)"
+				grep -v -x -F "${kv}" "${LC}" > "${LC}.xgs-tmp" || true
+				cat "${LC}.xgs-tmp" > "${LC}"
+				rm -f "${LC}.xgs-tmp"
+				REMOVED=1
+			fi
+		done
+		if [ "${REMOVED}" -eq 1 ]; then
+			echo "performance settings (no-tune): the install's boot lines removed from ${LC}; pfSense's own values apply from the next boot"
+		else
+			echo "performance settings left out (no-tune)"
+		fi
 	fi
 fi
 
