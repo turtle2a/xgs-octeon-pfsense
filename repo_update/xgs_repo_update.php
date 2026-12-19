@@ -16,6 +16,8 @@
 require_once("guiconfig.inc");
 
 const XGS_PATHFILE = "/usr/local/etc/xgs_octep.path";
+// The answer to the install's question, tuned or no-tune; install.sh reads it when nobody can answer.
+const XGS_TUNEFILE = "/usr/local/etc/xgs_octep.tune";
 
 function xgs_run($cmd, &$rc = null) {
 	$out = array();
@@ -53,6 +55,11 @@ function xgs_repo_behind($repo) {
 	return ctype_digit($n) ? (int)$n : null;
 }
 
+function xgs_tune_saved() {
+	$v = is_readable(XGS_TUNEFILE) ? trim((string)file_get_contents(XGS_TUNEFILE)) : "";
+	return $v === "no-tune" ? "no-tune" : "tuned";
+}
+
 $repo = xgs_repo();
 $output = "";
 $outclass = "info";
@@ -60,6 +67,11 @@ $outclass = "info";
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 	$action = $_POST["action"] ?? "";
 	$updscript = $repo . "/repo-update.sh";
+	// The choice on the page is what the install uses, whichever button runs it.
+	$tune = ($_POST["tune"] ?? "") === "no-tune" ? "no-tune" : "tuned";
+	if (in_array($action, array("update", "force", "tune"), true)) {
+		@file_put_contents(XGS_TUNEFILE, $tune . "\n");
+	}
 	if (!is_file($updscript)) {
 		$output = sprintf(gettext("repo-update.sh not found at %s (reinstall to get this file)."), $updscript);
 		$outclass = "danger";
@@ -71,6 +83,9 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
 		$outclass = $rc === 0 ? "success" : "danger";
 	} elseif ($action === "force") {
 		$output = xgs_run("/bin/sh " . escapeshellarg($updscript) . " --force", $rc);
+		$outclass = $rc === 0 ? "success" : "danger";
+	} elseif ($action === "tune") {
+		$output = xgs_run("/bin/sh " . escapeshellarg($repo . "/install.sh") . " --" . $tune, $rc);
 		$outclass = $rc === 0 ? "success" : "danger";
 	}
 }
@@ -131,9 +146,15 @@ include("head.inc");
 		</table>
 		<div class="alert alert-warning"><strong><?=gettext("Back up your pfSense configuration before updating (Diagnostics > Backup & Restore). An update may change the System Tunables and the boot loader settings.")?></strong></div>
 		<form method="post" action="xgs_repo_update.php">
+			<div style="margin-bottom:8px">
+				<b><?=gettext("pfSense performance settings")?></b> <?=gettext("(boot loader lines and System Tunables), used by an update and by Apply:")?><br>
+				<label style="font-weight:normal"><input type="radio" name="tune" value="tuned" <?=xgs_tune_saved() === "tuned" ? "checked" : ""?>> <b><?=gettext("tuned")?></b> &ndash; <?=gettext("recommended: best performance, as used for the high-load tests")?></label><br>
+				<label style="font-weight:normal"><input type="radio" name="tune" value="no-tune" <?=xgs_tune_saved() === "no-tune" ? "checked" : ""?>> <b><?=gettext("no-tune")?></b> &ndash; <?=gettext("pfSense's own settings; takes out what a tuned install added, keeps what you set by hand")?></label>
+			</div>
 			<button class="btn btn-default btn-sm" name="action" value="check"><?=gettext("Check for updates")?></button>
 			<button class="btn btn-primary btn-sm" name="action" value="update"><?=gettext("Pull & install updates")?></button>
 			<button class="btn btn-warning btn-sm" name="action" value="force" onclick="return confirm('<?=gettext("Force update: files in the project folder that were changed or added by hand are set aside (kept in the git stash, not deleted), then the published release is pulled and installed. Continue?")?>')"><?=gettext("Force update")?></button>
+			<button class="btn btn-default btn-sm" name="action" value="tune"><?=gettext("Apply performance settings")?></button>
 			<span class="help-block"><?=gettext("Pull & install: git fetch/merge --ff-only from origin, then reruns install.sh only if driver or status-page files changed in the pulled commits.")?> <?=gettext("Force update: use it when Pull & install says the update is blocked. It first sets aside the files in the project folder that differ from the published project (git stash; nothing is deleted), then pulls and installs.")?></span>
 		</form>
 <?php if ($output !== ""): ?>
