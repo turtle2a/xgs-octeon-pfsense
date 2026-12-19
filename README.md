@@ -153,7 +153,7 @@ serial text, so the test box uses the serial console only.
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
 
-**Performance settings:** the four `net.` lines above are pfSense settings, not driver settings. They were in use for all the tests in this repository and are set by the install for the highest performance under multi-user, multi-stream load. `install.sh --no-tune` leaves them out, and a line that is already in the file is not changed. The install also sets the System Tunables listed under Recommended pfSense tunables below.
+**Performance settings:** the four `net.` lines above are pfSense settings, not driver settings. They were in use for all the tests in this repository and are set by the install for the highest performance under multi-user, multi-stream load. The install asks once, tuned (recommended) or no-tune; with no-tune they are left out. A line that is already in the file is not changed. The install also sets the System Tunables listed under Recommended pfSense tunables below.
 
 Boot holds until the `octepN` interfaces exist (up to 300 s), so pfSense does
 not stop at the "assign interfaces" prompt. If it still does, go on after the
@@ -181,7 +181,7 @@ System Tunables (shown under System > Advanced > System Tunables, with the descr
 | `kern.random.fortuna.minpoolsize` | 64 | 192 |
 | `kern.random.harvest.mask` | 351 | 292 |
 
-Set at boot, written to `/boot/loader.conf.local` by `install.sh` (`--no-tune` leaves them out):
+Set at boot, written to `/boot/loader.conf.local` by `install.sh` (left out with no-tune):
 
 | Tunable | Default | Used |
 |---|---|---|
@@ -341,6 +341,23 @@ Run as root on the firewall, from this directory:
 This installs `xgs_octep.ko` into `/boot/modules`, loads it, adds the loader
 tunables below to `/boot/loader.conf.local`, installs the `rc.d` hook, and
 copies the status page, the Updates page and the LAN bridge page.
+
+Back up the pfSense configuration first (Diagnostics > Backup & Restore). The
+first install asks one question:
+
+    pfSense performance settings (boot loader lines and System Tunables; see README):
+      1) tuned    RECOMMENDED: best performance, as used for the high-load tests
+      2) no-tune  leave pfSense's own settings as they are
+    Choose 1 or 2 (Enter = 1, tuned, recommended):
+
+**1, tuned, is the recommended choice** and what Enter gives. The answer is kept,
+so later installs and updates do not ask again. To answer without the question,
+or to change the answer later:
+
+    /bin/sh ./install.sh --tuned
+    /bin/sh ./install.sh --no-tune
+
+What tuned sets is listed under [Recommended pfSense tunables](#recommended-pfsense-tunables-used-during-high-load-testing).
 
 Update an installed module (upload the new file first, then):
 
