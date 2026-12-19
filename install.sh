@@ -33,7 +33,7 @@ if [ -z "${PICK}" ]; then
 	if [ -t 0 ]; then
 		echo "pfSense performance settings (boot loader lines and System Tunables; see README):"
 		echo "  1) tuned    RECOMMENDED: best performance, as used for the high-load tests"
-		echo "  2) no-tune  pfSense's own settings; takes out what a tuned install added, keeps what you set by hand"
+		echo "  2) no-tune  pfSense's own settings; takes the tuned values out again (reboot afterwards)"
 		if [ "${LAST}" = no-tune ]; then
 			printf "Choose 1 or 2 (1 is recommended; Enter = 2, no-tune, your last answer): "
 		else
@@ -55,11 +55,11 @@ sh "${TOP}/driver/install.sh" --boot ${FLOW} ${TUNE}
 # The pfSense System Tunables the results were taken with (see README). One already set is kept.
 PHP=/usr/local/bin/php
 if [ -n "${TUNE}" ]; then
-	# no-tune also takes out the System Tunables a tuned install added; ones set by hand stay
+	# no-tune takes out the System Tunables that have the tuned values; ones with other values stay
 	if [ -x "${PHP}" ] && [ -f /etc/inc/config.inc ]; then
 		"${PHP}" -f "${TOP}/install_tunables.php" --remove || true
 	fi
-	echo "System Tunables (no-tune): the ones set by hand are left as they are"
+	echo "System Tunables (no-tune): the ones with other values than the tuned ones are left as they are"
 elif [ ! -x "${PHP}" ] || [ ! -f /etc/inc/config.inc ]; then
 	echo "WARNING: cannot set the System Tunables (php or pfSense's config.inc missing); see README"
 else

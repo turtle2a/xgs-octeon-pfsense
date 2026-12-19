@@ -6,9 +6,10 @@
 // Used by install.sh and uninstall.sh: the pfSense System Tunables the flow offload results were
 // taken with, for the host path under load from many users and streams.
 //   php -f install_tunables.php [--dry-run]            add the ones that are not in the configuration
-//   php -f install_tunables.php --remove [--dry-run]   take out the ones this script added
-// A tunable that is already in the configuration is left as it is. The ones added carry the
-// description below, and only those are removed. Exit: 0 done or nothing to do, 1 not possible.
+//   php -f install_tunables.php --remove [--dry-run]   take the tuned ones out again
+// Adding leaves a tunable that is already in the configuration as it is. Removing takes out the
+// ones this script added (they carry the description below) and any of the list that has the
+// tuned value, whoever set it; one with another value stays. Exit: 0 done or nothing to do.
 
 require_once("config.inc");
 require_once("util.inc");
@@ -72,9 +73,14 @@ $changed = array();
 
 if ($remove) {
 	foreach ($items as $it) {
-		if (is_array($it) && ($it["descr"] ?? "") === XTN_MARK) {
-			$changed[] = (string)($it["tunable"] ?? "");
+		$name = is_array($it) ? (string)($it["tunable"] ?? "") : "";
+		if ($name !== "" && (($it["descr"] ?? "") === XTN_MARK ||
+		    (isset($want[$name]) && trim((string)($it["value"] ?? "")) === $want[$name]))) {
+			$changed[] = $name;
 			continue;
+		}
+		if (isset($want[$name])) {
+			echo "kept as it is (your own value): " . $name . " = " . trim((string)($it["value"] ?? "")) . "\n";
 		}
 		$out[] = $it;
 	}
@@ -97,7 +103,7 @@ if ($remove) {
 }
 
 if (count($changed) == 0) {
-	echo ($remove ? "no System Tunables of this install to remove\n" : "System Tunables: nothing to add\n");
+	echo ($remove ? "System Tunables: none with the tuned values to remove\n" : "System Tunables: nothing to add\n");
 	exit(0);
 }
 foreach ($changed as $c) {
@@ -114,7 +120,8 @@ if (!function_exists("system_setup_sysctl") && file_exists("/etc/inc/system.inc"
 }
 if (function_exists("system_setup_sysctl")) {
 	system_setup_sysctl();
-	echo "applied now; see System > Advanced > System Tunables\n";
+	echo ($remove ? "removed; pfSense's own values apply to all of them after a reboot\n" :
+	    "applied now; see System > Advanced > System Tunables\n");
 } else {
 	echo "saved; they take effect at the next boot\n";
 }
