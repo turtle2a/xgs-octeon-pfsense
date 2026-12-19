@@ -16,8 +16,9 @@ for a in "$@"; do
 	--boot) BOOT=1 ;;
 	--flow) FLOW=1 ;;
 	--no-flow) FLOW=0 ;;
+	--tuned) TUNE=1 ;;
 	--no-tune) TUNE=0 ;;
-	*) echo "usage: install.sh [--boot] [--no-flow] [--no-tune]" >&2; exit 2 ;;
+	*) echo "usage: install.sh [--boot] [--no-flow] [--tuned | --no-tune]" >&2; exit 2 ;;
 	esac
 done
 

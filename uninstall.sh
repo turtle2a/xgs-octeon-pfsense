@@ -14,6 +14,7 @@ LC=/boot/loader.conf.local
 KO=/boot/modules/xgs_octep.ko
 FILES="/usr/local/etc/rc.d/xgs_octep
 /usr/local/etc/xgs_octep.path
+/usr/local/etc/xgs_octep.tune
 /usr/local/www/xgs_octep_status.php
 /usr/local/www/xgs_repo_update.php
 /usr/local/www/xgs_lan_bridge.php

@@ -7,17 +7,43 @@ TOP=$(cd "$(dirname "$0")" && pwd)
 
 # install.sh            module, boot settings (flow offload settings included), pages
 # install.sh --no-flow  the same, without the flow offload settings in /boot/loader.conf.local
-# install.sh --no-tune  the same, without the four pfSense performance settings in /boot/loader.conf.local
+# install.sh --tuned    set the pfSense performance settings (boot lines and System Tunables), no question
+# install.sh --no-tune  leave them out, no question
+# With neither, the install asks once at a terminal and uses the same answer from then on, so an
+# update does not ask again; where nobody can answer (the Updates page) it is tuned.
 FLOW=
 TUNE=
+PICK=
+CHOICE=${XGS_TUNE_FILE:-/usr/local/etc/xgs_octep.tune}
 for a in "$@"; do
 	case "$a" in
 	--flow) ;;
 	--no-flow) FLOW=--no-flow ;;
-	--no-tune) TUNE=--no-tune ;;
-	*) echo "usage: install.sh [--no-flow] [--no-tune]" >&2; exit 2 ;;
+	--tuned) PICK=tuned ;;
+	--no-tune) PICK=no-tune ;;
+	*) echo "usage: install.sh [--no-flow] [--tuned | --no-tune]" >&2; exit 2 ;;
 	esac
 done
+SAVE=1
+if [ -z "${PICK}" ] && [ -f "${CHOICE}" ]; then
+	case "$(cat "${CHOICE}")" in tuned) PICK=tuned ;; no-tune) PICK=no-tune ;; esac
+fi
+if [ -z "${PICK}" ]; then
+	if [ -t 0 ]; then
+		echo "pfSense performance settings (boot loader lines and System Tunables; see README):"
+		echo "  1) tuned    RECOMMENDED: best performance, as used for the high-load tests"
+		echo "  2) no-tune  leave pfSense's own settings as they are"
+		printf "Choose 1 or 2 (Enter = 1, tuned, recommended): "
+		read ans || ans=
+		case "${ans}" in 2) PICK=no-tune ;; *) PICK=tuned ;; esac
+	else
+		PICK=tuned
+		SAVE=0
+	fi
+fi
+[ "${SAVE}" -eq 0 ] || echo "${PICK}" > "${CHOICE}" 2>/dev/null || true
+echo "performance settings: ${PICK} (to change: install.sh --tuned or install.sh --no-tune)"
+[ "${PICK}" != no-tune ] || TUNE=--no-tune
 sh "${TOP}/driver/install.sh" --boot ${FLOW} ${TUNE}
 # The pfSense System Tunables the results were taken with (see README). One already set is kept.
 PHP=/usr/local/bin/php
