@@ -58,7 +58,8 @@ PHP=/usr/local/bin/php
 if [ -n "${TUNE}" ]; then
 	# no-tune takes out the System Tunables that have the tuned values; ones with other values stay
 	if [ -x "${PHP}" ] && [ -f /etc/inc/config.inc ]; then
-		"${PHP}" -f "${TOP}/install_tunables.php" --remove || true
+		"${PHP}" -f "${TOP}/install_tunables.php" -- --remove ||
+			echo "WARNING: the tuned System Tunables could not be removed; see System > Advanced > System Tunables"
 	fi
 	echo "System Tunables (no-tune): the ones with other values than the tuned ones are left as they are"
 elif [ ! -x "${PHP}" ] || [ ! -f /etc/inc/config.inc ]; then

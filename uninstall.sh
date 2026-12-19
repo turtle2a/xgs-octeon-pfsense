@@ -71,7 +71,8 @@ elif [ ! -x "${PHP}" ] || [ ! -f "${TOP}/uninstall_config.php" ] || [ ! -f /etc/
 	echo "WARNING: cannot clean the pfSense configuration (php or uninstall_config.php missing)."
 	echo "Unassign the octepN ports in Interfaces > Assignments before you restart."
 else
-	[ ! -f "${TOP}/install_tunables.php" ] || "${PHP}" -f "${TOP}/install_tunables.php" --remove || true
+	[ ! -f "${TOP}/install_tunables.php" ] || "${PHP}" -f "${TOP}/install_tunables.php" -- --remove ||
+		echo "WARNING: the tuned System Tunables could not be removed; see System > Advanced > System Tunables"
 	"${PHP}" -f "${TOP}/uninstall_config.php" octep
 	rc=$?
 	if [ "${rc}" -eq 1 ]; then

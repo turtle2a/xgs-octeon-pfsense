@@ -5,8 +5,8 @@
 //
 // Used by install.sh and uninstall.sh: the pfSense System Tunables the flow offload results were
 // taken with, for the host path under load from many users and streams.
-//   php -f install_tunables.php [--dry-run]            add the ones that are not in the configuration
-//   php -f install_tunables.php --remove [--dry-run]   take the tuned ones out again
+//   php -f install_tunables.php [-- --dry-run]         add the ones that are not in the configuration
+//   php -f install_tunables.php -- --remove [--dry-run]   take the tuned ones out again (the -- is needed)
 // Adding leaves a tunable that is already in the configuration as it is. Removing takes out the
 // ones this script added (they carry the description below) and any of the list that has the
 // tuned value, whoever set it; one with another value stays. Exit: 0 done or nothing to do.
