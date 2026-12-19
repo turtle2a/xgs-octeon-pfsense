@@ -153,6 +153,38 @@ Boot holds until the `octepN` interfaces exist (up to 300 s), so pfSense does
 not stop at the "assign interfaces" prompt. If it still does, go on after the
 NPU is ready (1 to 3 minutes).
 
+### pfSense tunables used during testing (optional)
+
+The flow offload results in this repository were taken on an appliance with the pfSense settings below changed from their defaults, and with no IDS running. They are optional: the driver does not need them and `install.sh` does not set them. They act on traffic the host handles, which is a connection's first second or two before it is handed to the NPU, and any connection that is not offloaded.
+
+Set in the GUI, System > Advanced > System Tunables:
+
+| Tunable | Default | Used |
+|---|---|---|
+| `hw.intr_storm_threshold` | 0 | 1500 |
+| `net.inet.ip.intr_queue_maxlen` | 1000 | 3096 |
+| `net.isr.dispatch` | direct | direct |
+| `kern.ipc.maxsockbuf` | 4262144 | 1100231784 |
+| `kern.ipc.soacceptqueue` | 128 | 1408 |
+| `net.inet.tcp.sendbuf_max` | 8388608 | 16777216 |
+| `net.inet.tcp.recvbuf_max` | 8388608 | 16777216 |
+| `net.inet.tcp.sendspace` | 65228 | 2097152 |
+| `net.inet.tcp.recvspace` | 65228 | 4194304 |
+| `net.inet.udp.recvspace` | 42080 | 12848576 |
+| `kern.random.fortuna.minpoolsize` | 64 | 192 |
+| `kern.random.harvest.mask` | 351 | 292 |
+
+Set at boot (a loader file; `/boot/loader.conf.local` is the one pfSense leaves alone):
+
+| Tunable | Default | Used |
+|---|---|---|
+| `net.isr.maxthreads` | 4 | -1 (one per CPU) |
+| `net.isr.defaultqlimit` | 256 | 2048 |
+| `net.inet.tcp.soreceive_stream` | 0 | 1 |
+| `net.inet.tcp.syncache.bucketlimit` | | 100 |
+
+The socket buffer sizes act on connections that end on the firewall itself, not on traffic passing through it. Which of these settings matter for the results, and by how much, has not been measured one by one.
+
 ### Recovery
 
 At the loader prompt, disable the data path and boot:
