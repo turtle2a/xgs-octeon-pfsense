@@ -164,7 +164,7 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_RX_FLOW_REV_SHIFT	25
 #define	XO_RX_FLOW_REV_MASK	0x3fU
 #define	XO_RX_FLOW_VALID	0x80000000U
-#define	XO_FLOW_MAX		24
+#define	XO_FLOW_MAX		128
 #define	XO_FLOW_HDR_MAX		128
 #define	XO_RX_BUDGET		128
 #define	XO_RX_TICKS		howmany(hz, 500)
@@ -237,12 +237,13 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	RPC_CMD_CONN_RECLAIM_FP	16
 #define	RPC_CMD_LO_CONN_READ	38
 #define	RPC_CMD_LO_MFLOW_READ	40
+#define	XO_FT_SLOTS		32
 #define	XO_FT_CONN_BASE		10000
 #define	XO_FT_NHOP_BASE		100
 #define	XO_FT_NWA_IFACE_BASE	0
-#define	XO_FT_MIN_FRAMES	100
 #define	XO_FT_MAX_AGE_MS	4000
 #define	XO_FT_TIMEOUT_S		60
+#define	XO_FT_CONN_ACTIVE	1
 #define	XO_FT_CONN_PENDING	2
 #define	XO_FT_CONN_AT_RETRANS	64
 #define	XO_FT_MAX_RETRANS	10
@@ -252,6 +253,8 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_FT_CONN_REV		1
 #define	XO_FT_ACTION_FWD	1
 #define	XO_FT_STATE_ACTIVE	2
+#define	XO_FT_STATE_GIVEN_BACK	0x80500001U
+#define	XO_FT_GB_HOLD_SEEN_DEF	8
 #define	XO_FT_NHOP_LEN		32
 #define	XO_FT_MFLOW_LEN		32
 #define	XO_FT_FLOW_LEN		180
@@ -265,6 +268,9 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_FWCFG_FASTPATH_ON	0x0001
 #define	XO_FWCFG_TCP_SEQ_CHECK	0x0002
 #define	XO_RPC_MAX_TRIES	60
+
+#define	XO_FT_CONN_AT(_slot)	(XO_FT_CONN_BASE + (_slot))
+#define	XO_FT_NHOP_AT(_slot, _dir)	(XO_FT_NHOP_BASE + ((_slot) * 2) + (_dir))
 
 static MALLOC_DEFINE(M_XGSOCTEP, "xgs_octep", "xgs_octep driver state");
 
@@ -305,6 +311,12 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_delay_ms, CTLFLAG_RWTUN, &xo_ft_delay_ms,
 static int xo_ft_revive = 1;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_revive, CTLFLAG_RWTUN, &xo_ft_revive, 0,
     "put a connection the NPU gave back for repeated segments back to valid (0 off, default 1)");
+static int xo_ft_close_release = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_close_release, CTLFLAG_RWTUN, &xo_ft_close_release, 0,
+    "release a slot when the NPU hands its connection back and a FIN or RST was seen (0 off, default 1)");
+static int xo_ft_gb_hold_seen = XO_FT_GB_HOLD_SEEN_DEF;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_gb_hold_seen, CTLFLAG_RWTUN, &xo_ft_gb_hold_seen, 0,
+    "keep a 0x80500001 connection from auto-release for this many revive checks (default 8)");
 /*
  * Attach the direction that carries the data first and the other this many ms later. The repeats
  * a cut-in makes are acknowledgements, and they pass on the host path while the second direction
@@ -348,6 +360,59 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, enable_aim, CTLFLAG_RDTUN, &xo_enable_aim, 1
 static int xo_ft = 0;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft, CTLFLAG_RWTUN, &xo_ft, 0,
     "allow programming one NPU flow by hand with ft_add (default off)");
+static int xo_ft_auto = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto, CTLFLAG_RWTUN, &xo_ft_auto, 0,
+    "automatically hand over the best live TCP pair and release it when returned/idle (default off)");
+static int xo_ft_auto_ms = 1000;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_ms, CTLFLAG_RWTUN, &xo_ft_auto_ms, 0,
+    "milliseconds between automatic hand-over checks (0 off, default 1000)");
+static int xo_ft_auto_min_frames = 2000;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_min_frames, CTLFLAG_RWTUN, &xo_ft_auto_min_frames, 0,
+    "minimum per-direction frames before auto cut-in (default 2000)");
+static int xo_ft_auto_warm_ms = 1500;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_warm_ms, CTLFLAG_RWTUN, &xo_ft_auto_warm_ms, 0,
+    "minimum tuple warm-up before auto cut-in (0 off, default 1500)");
+static int xo_ft_auto_bootstrap_ms = 2500;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_bootstrap_ms, CTLFLAG_RWTUN, &xo_ft_auto_bootstrap_ms, 0,
+    "for a tuple younger than this many ms, use startup min/warm thresholds (0 off, default 2500)");
+static int xo_ft_auto_bootstrap_min_frames = 400;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_bootstrap_min_frames, CTLFLAG_RWTUN, &xo_ft_auto_bootstrap_min_frames, 0,
+    "startup minimum per-direction frames while tuple age <= ft_auto_bootstrap_ms (default 400)");
+static int xo_ft_auto_bootstrap_warm_ms = 250;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_bootstrap_warm_ms, CTLFLAG_RWTUN, &xo_ft_auto_bootstrap_warm_ms, 0,
+    "startup tuple warm-up while tuple age <= ft_auto_bootstrap_ms (default 250)");
+static int xo_ft_auto_nat_stable_ms = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_nat_stable_ms, CTLFLAG_RWTUN, &xo_ft_auto_nat_stable_ms, 0,
+    "require candidate tuple/NAT fields to stay unchanged this many ms before auto cut-in (0 off, default 0)");
+/*
+ * A routed pair with no NAT is its own mirror, so the tuples do not say which side opened it.
+ * With this on, the side seen first is taken as the originator.
+ */
+static int xo_ft_auto_nonat = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_nonat, CTLFLAG_RWTUN, &xo_ft_auto_nonat, 0,
+    "auto mode also hands over TCP pairs with no NAT, originator = side seen first (0 off, default 0)");
+/*
+ * Several connections to one server and port give reply flows that all fit every original by
+ * address and port alone. pf holds which translated port belongs to which connection.
+ */
+static int xo_ft_auto_pf_pair = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_pf_pair, CTLFLAG_RWTUN, &xo_ft_auto_pf_pair, 0,
+    "auto mode hands over a NAT pair only when pf's state joins its two directions (0 off, default 1)");
+static int xo_ft_auto_dport = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_dport, CTLFLAG_RWTUN, &xo_ft_auto_dport, 0,
+    "when set (>0), auto mode considers only TCP pairs whose destination port matches this value (0 = any)");
+static int xo_ft_auto_rotate_ms = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_rotate_ms, CTLFLAG_RWTUN, &xo_ft_auto_rotate_ms, 0,
+    "when all auto slots are in use, release the oldest slot after this many ms if another eligible pair is waiting (0 off, default 0)");
+static int xo_ft_auto_idle_ms = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_idle_ms, CTLFLAG_RWTUN, &xo_ft_auto_idle_ms, 0,
+    "when auto mode is on, release an offloaded flow if both directions are unseen this long (0 off, default 0)");
+static int xo_ft_auto_stale_ms = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_stale_ms, CTLFLAG_RWTUN, &xo_ft_auto_stale_ms, 0,
+    "safety release in auto mode: clear a pinned offloaded slot if both directions stay unseen this long (0 off, default 0)");
+static int xo_ft_stage_young_ms = 2500;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_stage_young_ms, CTLFLAG_RWTUN, &xo_ft_stage_young_ms, 0,
+    "for tuples younger than this many ms, attach both directions immediately even if ft_stage_ms > 0 (0 off, default 2500)");
 /*
  * A next hop names its egress by the logical interface number, with nothing added; the microflow
  * asks for all four header rewrites. Both as measured on the Linux driver (its build 5). The
@@ -356,6 +421,9 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft, CTLFLAG_RWTUN, &xo_ft, 0,
 static int xo_ft_iface_base = XO_FT_NWA_IFACE_BASE;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_nhop_iface_base, CTLFLAG_RWTUN, &xo_ft_iface_base, 0,
     "offset added to the logical interface number in a next hop (default 0)");
+static int xo_ft_nhop_mtu = XO_LIF_MTU;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_nhop_mtu, CTLFLAG_RWTUN, &xo_ft_nhop_mtu, 0,
+    "nhop MTU to program (0 = use egress interface MTU, default 1500)");
 /*
  * What the Linux driver sends each time the gate is switched on, before the gate itself: the
  * live user id every connection made here carries (0), and the two revisions every microflow
@@ -417,7 +485,10 @@ struct xo_ft_slot {
 	uint64_t	frames;
 	uint64_t	bytes;
 	uint64_t	seq;
+	int		first_seen;
 	int		last_seen;
+	int		tuple_since;
+	bool		fin;
 	uint8_t		proto;
 	uint8_t		src[4];
 	uint8_t		dst[4];
@@ -481,6 +552,7 @@ struct xo_softc {
 	struct timeout_task	rearm;
 	struct timeout_task	revive;
 	struct timeout_task	stage;
+	struct timeout_task	autoft;
 	struct timeout_task	bridge;
 	bool			bridge_warned;
 	struct xo_softc		*msix_self[XO_RING_COUNT];
@@ -563,19 +635,34 @@ struct xo_softc {
 	uint64_t		mon_cnt[XO_SYS_CNT_COUNT];
 	uint32_t		stalls;
 	uint32_t		stall_max_s;
-	bool			ft_used;
-	uint32_t		ft_id[2];
-	uint32_t		ft_rev[2];
+	bool			ft_used[XO_FT_SLOTS];
+	uint32_t		ft_id[XO_FT_SLOTS][2];
+	uint32_t		ft_rev[XO_FT_SLOTS][2];
 	uint32_t		ft_programmed;
 	uint32_t		ft_failed;
+	uint32_t		ft_fail_nhop0;
+	uint32_t		ft_fail_nhop1;
+	uint32_t		ft_fail_flow_create;
+	uint32_t		ft_fail_verify;
+	uint32_t		ft_fail_other;
 	uint32_t		ft_reclaimed;
 	uint32_t		ft_revived;
-	uint32_t		ft_rv_seen;
-	int			ft_stage_dir;
-	int			ft_rv_wait;
-	int			ft_rv_last;
-	int			ft_add_ticks;
-	uint8_t			ft_fc[XO_FT_FLOW_LEN];
+	uint32_t		ft_auto_added;
+	uint32_t		ft_auto_released;
+	uint32_t		ft_auto_failed;
+	uint32_t		ft_pair_refused;
+	uint32_t		ft_closed;
+	uint32_t		ft_reident;
+	uint32_t		ft_last_slot;
+	uint32_t		ft_last_conn;
+	int			ft_last_err;
+	char			ft_last_step[16];
+	uint32_t		ft_rv_seen[XO_FT_SLOTS];
+	int			ft_stage_dir[XO_FT_SLOTS];
+	int			ft_rv_wait[XO_FT_SLOTS];
+	int			ft_rv_last[XO_FT_SLOTS];
+	int			ft_add_ticks[XO_FT_SLOTS];
+	uint8_t			ft_fc[XO_FT_SLOTS][XO_FT_FLOW_LEN];
 	bool			stopping;
 	bool			ready;
 	bool			nwa_done;
@@ -2150,6 +2237,9 @@ xo_flow_tuple(const uint8_t *f, uint32_t len, struct xo_ft_slot *t)
 		t->sport = be16dec(f + l4);
 		t->dport = be16dec(f + l4 + 2);
 	}
+	/* FIN or RST: the connection is closing */
+	if (t->proto == 6 && len >= l4 + 14 && ip_len >= ihl + 14)
+		t->fin = (f[l4 + 13] & 0x05) != 0;
 	return (true);
 }
 
@@ -2203,6 +2293,8 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 		e->id = ident & XO_RX_FLOW_ID_MASK;
 		e->rev = rev;
 		e->tag = tag;
+		e->first_seen = ticks;
+		e->tuple_since = ticks;
 	}
 	if (e->tuple_valid != t.tuple_valid || e->proto != t.proto || e->sport != t.sport ||
 	    e->dport != t.dport || e->vlan != t.vlan || memcmp(e->src, t.src, 4) != 0 ||
@@ -2217,9 +2309,13 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 		memcpy(e->smac, t.smac, ETHER_ADDR_LEN);
 		memcpy(e->dmac, t.dmac, ETHER_ADDR_LEN);
 		e->vlan = t.vlan;
+		e->tuple_since = ticks;
 		e->frames = 0;
 		e->bytes = 0;
+		e->fin = false;
 	}
+	if (t.fin)
+		e->fin = true;
 	e->frames++;
 	e->bytes += frame_len;
 	e->seq = ++sc->flow_seq;
@@ -2879,8 +2975,28 @@ xo_ft_mflow(uint8_t *p, uint32_t id, uint32_t rev, uint32_t dir, uint32_t conn, 
 	le32enc(p + 20, nhop);
 }
 
+static uint16_t
+xo_ft_nhop_mtu_pick(struct xo_softc *sc, int port_idx)
+{
+	int v;
+
+	if (xo_ft_nhop_mtu > 0) {
+		v = xo_ft_nhop_mtu;
+	} else if (port_idx >= 0 && port_idx < XO_PORT_MAX && sc->port[port_idx].ifp != NULL) {
+		v = if_getmtu(sc->port[port_idx].ifp);
+	} else {
+		v = XO_LIF_MTU;
+	}
+	if (v < ETHERMIN)
+		v = ETHERMIN;
+	if (v > 0xffff)
+		v = 0xffff;
+	return ((uint16_t)v);
+}
+
 static void
-xo_ft_nhop(uint8_t *p, uint32_t index, const uint8_t *dmac, const uint8_t *smac, uint8_t iface)
+xo_ft_nhop(uint8_t *p, uint32_t index, const uint8_t *dmac, const uint8_t *smac, uint8_t iface,
+    uint16_t mtu)
 {
 	memset(p, 0, XO_FT_NHOP_LEN);
 	le32enc(p, index);
@@ -2890,7 +3006,7 @@ xo_ft_nhop(uint8_t *p, uint32_t index, const uint8_t *dmac, const uint8_t *smac,
 	be16enc(p + 20, ETHERTYPE_IP);
 	p[26] = 1;
 	p[27] = iface;
-	le16enc(p + 28, XO_LIF_MTU);
+	le16enc(p + 28, mtu);
 }
 
 static int
@@ -3036,11 +3152,15 @@ xo_ft_flow_write(struct xo_softc *sc, uint8_t cmd, const uint8_t *payload, uint1
 }
 
 static void
-xo_ft_reclaim_conn(struct xo_softc *sc)
+xo_ft_reclaim_conn(struct xo_softc *sc, uint32_t slot)
 {
 	uint8_t req[8] = {};
 	const uint8_t *entry;
-	uint32_t conn = XO_FT_CONN_BASE, flags;
+	uint32_t conn, flags;
+
+	if (slot >= XO_FT_SLOTS)
+		return;
+	conn = XO_FT_CONN_AT(slot);
 
 	if (xo_ft_conn_read(sc, conn, &entry) == 0) {
 		flags = le32dec(entry);
@@ -3054,22 +3174,123 @@ xo_ft_reclaim_conn(struct xo_softc *sc)
 }
 
 static void
-xo_ft_teardown(struct xo_softc *sc)
+xo_ft_teardown(struct xo_softc *sc, uint32_t slot)
 {
 	uint8_t m[XO_FT_MFLOW_LEN];
-	uint32_t conn = XO_FT_CONN_BASE, i;
+	uint32_t conn, i;
 
-	xo_ft_reclaim_conn(sc);
+	if (slot >= XO_FT_SLOTS)
+		return;
+	conn = XO_FT_CONN_AT(slot);
+	xo_ft_reclaim_conn(sc, slot);
 	for (i = 0; i < 2; i++) {
-		xo_ft_mflow(m, sc->ft_id[i], sc->ft_rev[i], 0, conn, XO_FT_NHOP_BASE + i, true);
+		xo_ft_mflow(m, sc->ft_id[slot][i], sc->ft_rev[slot][i], 0, conn,
+		    XO_FT_NHOP_AT(slot, i), true);
 		(void)xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
 	}
-	sc->ft_used = false;
-	sc->ft_stage_dir = -1;
-	memset(sc->tx_flow, 0, sizeof(sc->tx_flow));
+	sc->ft_used[slot] = false;
+	sc->ft_stage_dir[slot] = -1;
+	sc->ft_add_ticks[slot] = 0;
+	sc->ft_rv_wait[slot] = 0;
+	sc->ft_rv_last[slot] = 0;
+	sc->ft_rv_seen[slot] = 0;
+	sc->ft_id[slot][0] = sc->ft_id[slot][1] = 0;
+	sc->ft_rev[slot][0] = sc->ft_rev[slot][1] = 0;
+	memset(sc->ft_fc[slot], 0, sizeof(sc->ft_fc[slot]));
+	if (slot == 0)
+		memset(sc->tx_flow, 0, sizeof(sc->tx_flow));
 }
 
 /* Copy the best reverse-direction TCP pair; orig is the side whose peer shows SNAT. */
+static bool
+xo_ft_pair_in_use(struct xo_softc *sc, const struct xo_ft_slot *a, const struct xo_ft_slot *b)
+{
+	uint32_t slot;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		if (!sc->ft_used[slot])
+			continue;
+		if ((sc->ft_id[slot][0] == a->id && sc->ft_rev[slot][0] == a->rev &&
+		    sc->ft_id[slot][1] == b->id && sc->ft_rev[slot][1] == b->rev) ||
+		    (sc->ft_id[slot][0] == b->id && sc->ft_rev[slot][0] == b->rev &&
+		    sc->ft_id[slot][1] == a->id && sc->ft_rev[slot][1] == a->rev))
+			return (true);
+	}
+	return (false);
+}
+
+static uint32_t
+xo_ft_used_count(const struct xo_softc *sc)
+{
+	uint32_t slot, n = 0;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++)
+		if (sc->ft_used[slot])
+			n++;
+	return (n);
+}
+
+static int
+xo_ft_oldest_slot(struct xo_softc *sc, int *age_ms)
+{
+	uint32_t slot;
+	int best_slot = -1;
+	int best_age = -1;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		int age;
+
+		if (!sc->ft_used[slot] || sc->ft_add_ticks[slot] == 0)
+			continue;
+		age = (int)((ticks - sc->ft_add_ticks[slot]) * 1000 / hz);
+		if (age > best_age) {
+			best_age = age;
+			best_slot = (int)slot;
+		}
+	}
+	if (age_ms != NULL)
+		*age_ms = best_age;
+	return (best_slot);
+}
+
+static int
+xo_ft_tuple_age_ms(const struct xo_ft_slot *e)
+{
+	return ((int)((ticks - e->first_seen) * 1000 / hz));
+}
+
+static void
+xo_ft_pick_thresholds(const struct xo_ft_slot *e, int *min_frames, int *warm_ms)
+{
+	int mf = imax(xo_ft_auto_min_frames, 1);
+	int wm = imax(xo_ft_auto_warm_ms, 0);
+
+	if (xo_ft_auto_bootstrap_ms > 0 && xo_ft_tuple_age_ms(e) <= xo_ft_auto_bootstrap_ms) {
+		mf = imax(xo_ft_auto_bootstrap_min_frames, 1);
+		wm = imax(xo_ft_auto_bootstrap_warm_ms, 0);
+	}
+	*min_frames = mf;
+	*warm_ms = wm;
+}
+
+static int xo_pf_pair_ok(const struct xo_ft_slot *, const struct xo_ft_slot *);
+
+/* True when a slot already carries this flow, as either direction. */
+static bool
+xo_ft_flow_in_use(struct xo_softc *sc, const struct xo_ft_slot *e)
+{
+	uint32_t slot, d;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		if (!sc->ft_used[slot])
+			continue;
+		for (d = 0; d < 2; d++)
+			if (sc->ft_id[slot][d] == e->id && sc->ft_rev[slot][d] == e->rev)
+				return (true);
+	}
+	return (false);
+}
+
 static bool
 xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *reply)
 {
@@ -3080,22 +3301,58 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 	mtx_lock(&sc->flow_lock);
 	for (i = 0; i < XO_FLOW_MAX; i++) {
 		const struct xo_ft_slot *a = &sc->flow[i];
+		int a_min_frames, a_warm_ms;
 
-		if (!a->used || !a->tuple_valid || a->proto != 6 || a->frames < XO_FT_MIN_FRAMES ||
+		xo_ft_pick_thresholds(a, &a_min_frames, &a_warm_ms);
+		if (!a->used || !a->tuple_valid || a->proto != 6 || a->fin ||
+		    a->frames < (uint64_t)a_min_frames ||
+		    (a_warm_ms > 0 && xo_ft_tuple_age_ms(a) < a_warm_ms) ||
+		    (xo_ft_auto_nat_stable_ms > 0 &&
+		    (ticks - a->tuple_since) * 1000 / hz < xo_ft_auto_nat_stable_ms) ||
 		    (ticks - a->last_seen) * 1000 / hz > XO_FT_MAX_AGE_MS)
 			continue;
 		for (j = 0; j < XO_FLOW_MAX; j++) {
 			const struct xo_ft_slot *b = &sc->flow[j];
+			int b_min_frames, b_warm_ms;
 
-			if (j == i || !b->used || !b->tuple_valid || b->proto != 6 ||
-			    b->frames < XO_FT_MIN_FRAMES ||
+			xo_ft_pick_thresholds(b, &b_min_frames, &b_warm_ms);
+			if (j == i || !b->used || !b->tuple_valid || b->proto != 6 || b->fin ||
+			    b->frames < (uint64_t)b_min_frames ||
+			    (b_warm_ms > 0 && xo_ft_tuple_age_ms(b) < b_warm_ms) ||
+			    (xo_ft_auto_nat_stable_ms > 0 &&
+			    (ticks - b->tuple_since) * 1000 / hz < xo_ft_auto_nat_stable_ms) ||
 			    (ticks - b->last_seen) * 1000 / hz > XO_FT_MAX_AGE_MS ||
 			    a->tag == b->tag || memcmp(b->src, a->dst, 4) != 0 ||
 			    b->sport != a->dport)
 				continue;
 			if (memcmp(b->dst, a->src, 4) == 0 && b->dport == a->sport) {
-				ambiguous = true;
+				int lead = a->first_seen - b->first_seen;
+
+				if (xo_ft_auto_nonat == 0) {
+					ambiguous = true;
+					continue;
+				}
+				/* each mirror pair is visited twice; keep the order with the opener first */
+				if (lead > 0 || (lead == 0 && i > j))
+					continue;
+			}
+			if (xo_ft_auto_dport > 0) {
+				uint16_t want = (uint16_t)xo_ft_auto_dport;
+
+				if (a->dport != want || b->sport != want)
+					continue;
+			}
+			if (xo_ft_pair_in_use(sc, a, b) || xo_ft_flow_in_use(sc, a) ||
+			    xo_ft_flow_in_use(sc, b))
 				continue;
+			if (xo_ft_auto_pf_pair != 0 &&
+			    (memcmp(b->dst, a->src, 4) != 0 || b->dport != a->sport)) {
+				int ok = xo_pf_pair_ok(a, b);
+
+				if (ok == 0 || ok == -1) {
+					sc->ft_pair_refused++;
+					continue;
+				}
 			}
 			if (a->frames + b->frames > best) {
 				best = a->frames + b->frames;
@@ -3109,6 +3366,54 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 	if (!found && ambiguous)
 		device_printf(sc->dev, "ft: pair has no NAT, orientation ambiguous: refused\n");
 	return (found);
+}
+
+static bool
+xo_ft_pair_idle(struct xo_softc *sc, uint32_t slot, int idle_ms)
+{
+	bool seen[2] = { false, false };
+	uint32_t i;
+	int age;
+
+	if (slot >= XO_FT_SLOTS || idle_ms <= 0 || !sc->ft_used[slot])
+		return (false);
+	mtx_lock(&sc->flow_lock);
+	for (i = 0; i < XO_FLOW_MAX; i++) {
+		const struct xo_ft_slot *e = &sc->flow[i];
+
+		if (!e->used)
+			continue;
+		age = (int)((ticks - e->last_seen) * 1000 / hz);
+		if (age < 0 || age > idle_ms)
+			continue;
+		if (e->id == sc->ft_id[slot][0] && e->rev == sc->ft_rev[slot][0])
+			seen[0] = true;
+		else if (e->id == sc->ft_id[slot][1] && e->rev == sc->ft_rev[slot][1])
+			seen[1] = true;
+	}
+	mtx_unlock(&sc->flow_lock);
+	return (!seen[0] && !seen[1]);
+}
+
+/* True when the host saw a FIN or RST on either direction of the slot's connection. */
+static bool
+xo_ft_pair_closed(struct xo_softc *sc, uint32_t slot)
+{
+	bool closed = false;
+	uint32_t i, d;
+
+	mtx_lock(&sc->flow_lock);
+	for (i = 0; i < XO_FLOW_MAX && !closed; i++) {
+		const struct xo_ft_slot *e = &sc->flow[i];
+
+		if (!e->used || !e->fin)
+			continue;
+		for (d = 0; d < 2; d++)
+			if (e->id == sc->ft_id[slot][d] && e->rev == sc->ft_rev[slot][d])
+				closed = true;
+	}
+	mtx_unlock(&sc->flow_lock);
+	return (closed);
 }
 
 /* pf's lookup, found by name so the module loads whether or not pf is there. */
@@ -3172,42 +3477,105 @@ xo_pf_mark_sloppy(const struct xo_ft_slot *t)
 	return (n);
 }
 
+/*
+ * Ask pf whether the reply flow is the translated side of the original: 1 yes, 0 pf joins it to
+ * another connection, -1 pf has no state for it, -2 pf cannot be asked (absent, or a kernel other
+ * than the one this was built against).
+ */
 static int
-xo_ft_add(struct xo_softc *sc)
+xo_pf_pair_ok(const struct xo_ft_slot *a, const struct xo_ft_slot *b)
+{
+	static const u_int dirs[2] = { PF_IN, PF_OUT };
+	struct pf_state_key_cmp key;
+	struct pf_kstate *s;
+	caddr_t sym = NULL;
+	int d, order, k, i, ok = -1;
+
+	if (osreldate != __FreeBSD_version)
+		return (-2);
+	if (xo_pf_find == NULL) {
+		(void)linker_file_foreach(xo_pf_in_file, &sym);
+		if (sym == NULL)
+			return (-2);
+		xo_pf_find = (xo_pf_find_t *)sym;
+	}
+	CURVNET_SET(vnet0);
+	/* the reply tuple is one state's key: the first state found decides */
+	for (d = 0; d < 2 && ok == -1; d++) {
+		for (order = 0; order < 2 && ok == -1; order++) {
+			bzero(&key, sizeof(key));
+			key.af = AF_INET;
+			key.proto = IPPROTO_TCP;
+			memcpy(&key.addr[order].v4, b->src, 4);
+			memcpy(&key.addr[1 - order].v4, b->dst, 4);
+			key.port[order] = htons(b->sport);
+			key.port[1 - order] = htons(b->dport);
+			s = xo_pf_find(&key, dirs[d], NULL);
+			if (s == NULL)
+				continue;
+			ok = 0;
+			for (k = 0; k < 2; k++) {
+				const struct pf_state_key *sk = s->key[k];
+
+				if (sk == NULL || sk->af != AF_INET)
+					continue;
+				for (i = 0; i < 2; i++)
+					if (memcmp(&sk->addr[i].v4, a->src, 4) == 0 &&
+					    sk->port[i] == htons(a->sport) &&
+					    memcmp(&sk->addr[1 - i].v4, a->dst, 4) == 0 &&
+					    sk->port[1 - i] == htons(a->dport))
+						ok = 1;
+			}
+			PF_STATE_UNLOCK(s);
+		}
+	}
+	CURVNET_RESTORE();
+	return (ok);
+}
+
+static int
+xo_ft_add(struct xo_softc *sc, uint32_t slot)
 {
 	uint8_t nh[2][XO_FT_NHOP_LEN], fc[XO_FT_FLOW_LEN];
 	struct xo_ft_slot a, b;
 	uint8_t *nat;
-	uint32_t flags;
+	uint32_t conn, flags;
+	uint16_t nh_mtu0, nh_mtu1;
+	int age_a_ms, age_b_ms;
 	int err, ia, ib, first;
 	const char *step = "none";
-	bool snat, dnat, pending = false;
+	bool snat, dnat, pending = false, stage_young = false;
 
 	sx_assert(&sc->lock, SA_XLOCKED);
+	if (slot >= XO_FT_SLOTS)
+		return (EINVAL);
 	if (!sc->rpc_ready || !sc->offload_on)
 		return (ENXIO);
 	if (xo_accel_platform(sc) != 0)
 		return (ENOENT);
-	if (sc->ft_used)
+	if (sc->ft_used[slot])
 		return (EBUSY);
+	conn = XO_FT_CONN_AT(slot);
 	if (!xo_ft_pick(sc, &a, &b))
 		return (ENOENT);
-	if (sc->ft_id[0] != 0 || sc->ft_id[1] != 0)
-		xo_ft_teardown(sc);
+	if (sc->ft_id[slot][0] != 0 || sc->ft_id[slot][1] != 0)
+		xo_ft_teardown(sc, slot);
 	else
-		xo_ft_reclaim_conn(sc);
+		xo_ft_reclaim_conn(sc, slot);
 	xo_ft_prepare(sc);
 	ia = xo_iface_for_tag(a.tag);
 	ib = xo_iface_for_tag(b.tag);
 	if (ia < 0 || ib < 0)
 		return (ENODEV);
 
-	xo_ft_nhop(nh[0], XO_FT_NHOP_BASE, b.smac, b.dmac, ib + xo_ft_iface_base);
-	xo_ft_nhop(nh[1], XO_FT_NHOP_BASE + 1, a.smac, a.dmac, ia + xo_ft_iface_base);
+	nh_mtu0 = xo_ft_nhop_mtu_pick(sc, ib);
+	nh_mtu1 = xo_ft_nhop_mtu_pick(sc, ia);
+	xo_ft_nhop(nh[0], XO_FT_NHOP_AT(slot, 0), b.smac, b.dmac, ib + xo_ft_iface_base, nh_mtu0);
+	xo_ft_nhop(nh[1], XO_FT_NHOP_AT(slot, 1), a.smac, a.dmac, ia + xo_ft_iface_base, nh_mtu1);
 
 	memset(fc, 0, sizeof(fc));
-	le32enc(fc, XO_FT_CONN_BASE);
-	le32enc(fc + 12, XO_FT_CONN_BASE);
+	le32enc(fc, conn);
+	le32enc(fc + 12, conn);
 	nat = fc + XO_FT_FLOW_OFF_NAT;
 	memcpy(nat, a.src, 4);
 	memcpy(nat + 4, a.dst, 4);
@@ -3217,22 +3585,26 @@ xo_ft_add(struct xo_softc *sc)
 	be16enc(nat + 18, a.sport);
 	be16enc(nat + 20, b.sport);
 	be16enc(nat + 22, b.dport);
+	age_a_ms = xo_ft_tuple_age_ms(&a);
+	age_b_ms = xo_ft_tuple_age_ms(&b);
+	stage_young = xo_ft_stage_young_ms > 0 &&
+	    (age_a_ms <= xo_ft_stage_young_ms || age_b_ms <= xo_ft_stage_young_ms);
 	snat = memcmp(b.dst, a.src, 4) != 0 || b.dport != a.sport;
 	dnat = memcmp(b.src, a.dst, 4) != 0 || b.sport != a.dport;
 	flags = XO_FT_CONN_REV | (XO_FT_VERDICT & 3) << 21 | 1U << 30 | (uint32_t)snat << 20 |
 	    (uint32_t)dnat << 19;
 	le32enc(fc + 4, flags);
 	first = b.bytes > a.bytes ? 1 : 0;
-	le32enc(fc + XO_FT_FLOW_OFF_VALID, xo_ft_stage_ms > 0 ? 1U << first : 3);
-	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_O, a.id, a.rev, 0, XO_FT_CONN_BASE, XO_FT_NHOP_BASE,
+	le32enc(fc + XO_FT_FLOW_OFF_VALID, (xo_ft_stage_ms > 0 && !stage_young) ? 1U << first : 3);
+	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_O, a.id, a.rev, 0, conn, XO_FT_NHOP_AT(slot, 0),
 	    false);
-	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_R, b.id, b.rev, 1, XO_FT_CONN_BASE,
-	    XO_FT_NHOP_BASE + 1, false);
+	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_R, b.id, b.rev, 1, conn,
+	    XO_FT_NHOP_AT(slot, 1), false);
 
-	sc->ft_id[0] = a.id;
-	sc->ft_rev[0] = a.rev;
-	sc->ft_id[1] = b.id;
-	sc->ft_rev[1] = b.rev;
+	sc->ft_id[slot][0] = a.id;
+	sc->ft_rev[slot][0] = a.rev;
+	sc->ft_id[slot][1] = b.id;
+	sc->ft_rev[slot][1] = b.rev;
 	step = "nhop0";
 	err = xo_rpc_submit(sc, RPC_CMD_NHOP_PROGRAM, nh[0], XO_FT_NHOP_LEN);
 	if (err == 0) {
@@ -3244,27 +3616,41 @@ xo_ft_add(struct xo_softc *sc)
 		err = xo_ft_flow_write(sc, RPC_CMD_FLOW_CREATE_FP, fc, sizeof(fc));
 	}
 	if (err == EINPROGRESS) {
-		device_printf(sc->dev, "ft: conn %u given back at cut-in, reviving\n",
-		    XO_FT_CONN_BASE);
+		device_printf(sc->dev, "ft: slot %u conn %u given back at cut-in, reviving\n",
+		    slot, conn);
 		pending = true;
 		err = 0;
 	}
 	if (err != 0) {
 		sc->ft_failed++;
-		device_printf(sc->dev, "ft: program failed at %s (%d) ids %u/%u\n", step, err,
-		    a.id, b.id);
+		sc->ft_last_slot = slot;
+		sc->ft_last_conn = conn;
+		sc->ft_last_err = err;
+		strlcpy(sc->ft_last_step, step, sizeof(sc->ft_last_step));
+		if (strcmp(step, "nhop0") == 0)
+			sc->ft_fail_nhop0++;
+		else if (strcmp(step, "nhop1") == 0)
+			sc->ft_fail_nhop1++;
+		else if (strcmp(step, "flow-create") == 0) {
+			sc->ft_fail_flow_create++;
+			if (err == EIO)
+				sc->ft_fail_verify++;
+		} else
+			sc->ft_fail_other++;
+		device_printf(sc->dev, "ft: slot %u program failed at %s (%d) ids %u/%u\n",
+		    slot, step, err, a.id, b.id);
 		if (err != EAGAIN && err != ESTALE && err != EBUSY && strcmp(step, "flow-create") == 0) {
-			xo_ft_teardown(sc);
-			device_printf(sc->dev, "ft: rolled back conn %u\n", XO_FT_CONN_BASE);
+			xo_ft_teardown(sc, slot);
+			device_printf(sc->dev, "ft: slot %u rolled back conn %u\n", slot, conn);
 		}
 		return (err);
 	}
-	sc->ft_used = true;
+	sc->ft_used[slot] = true;
 	sc->ft_programmed++;
-	memcpy(sc->ft_fc, fc, sizeof(sc->ft_fc));
-	sc->ft_add_ticks = ticks;
-	sc->ft_rv_wait = 0;
-	sc->ft_rv_seen = 0;
+	memcpy(sc->ft_fc[slot], fc, sizeof(sc->ft_fc[slot]));
+	sc->ft_add_ticks[slot] = ticks;
+	sc->ft_rv_wait[slot] = 0;
+	sc->ft_rv_seen[slot] = 0;
 	if (xo_ft_pf_sloppy != 0) {
 		int na = xo_pf_mark_sloppy(&a), nb = xo_pf_mark_sloppy(&b);
 
@@ -3272,33 +3658,44 @@ xo_ft_add(struct xo_softc *sc)
 		    imax(na, 0) + imax(nb, 0), na == -1 ? " (pf not found)" :
 		    na == -2 ? " (kernel differs from the build, pf left alone)" : "");
 	}
-	sc->ft_stage_dir = -1;
-	if (xo_ft_stage_ms > 0) {
-		sc->ft_stage_dir = 1 - first;
-		device_printf(sc->dev, "ft: staged: %s direction attached (bytes %ju/%ju), %s in %d ms\n",
-		    first == 0 ? "orig" : "reply", (uintmax_t)a.bytes, (uintmax_t)b.bytes,
-		    first == 0 ? "reply" : "orig", xo_ft_stage_ms);
+	sc->ft_stage_dir[slot] = -1;
+	if (xo_ft_stage_ms > 0 && !stage_young) {
+		sc->ft_stage_dir[slot] = 1 - first;
+		device_printf(sc->dev, "ft: slot %u staged: %s direction attached (bytes %ju/%ju), "
+		    "%s in %d ms\n", slot, first == 0 ? "orig" : "reply",
+		    (uintmax_t)a.bytes, (uintmax_t)b.bytes, first == 0 ? "reply" : "orig",
+		    xo_ft_stage_ms);
 		taskqueue_enqueue_timeout(sc->tq, &sc->stage, imax(xo_ft_stage_ms * hz / 1000, 1));
+	} else if (xo_ft_stage_ms > 0 && stage_young) {
+		device_printf(sc->dev,
+		    "ft: slot %u startup cut-in: both directions attached immediately "
+		    "(tuple age %d/%d ms <= %d ms)\n",
+		    slot, age_a_ms, age_b_ms, xo_ft_stage_young_ms);
 	}
 	if (xo_ft_revive != 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->revive, pending ? 1 : imax(hz / 50, 1));
 	if (xo_ft_rearm_s > 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->rearm, xo_ft_rearm_s * hz);
-	xo_tx_flow_set(&sc->tx_flow[0], a.id, a.rev, b.dst, b.dport, b.src, b.sport);
-	xo_tx_flow_set(&sc->tx_flow[1], b.id, b.rev, a.dst, a.dport, a.src, a.sport);
+	if (slot == 0) {
+		xo_tx_flow_set(&sc->tx_flow[0], a.id, a.rev, b.dst, b.dport, b.src, b.sport);
+		xo_tx_flow_set(&sc->tx_flow[1], b.id, b.rev, a.dst, a.dport, a.src, a.sport);
+	}
 	xo_ft_dump(sc, "nhop-orig", nh[0], sizeof(nh[0]));
 	xo_ft_dump(sc, "nhop-reply", nh[1], sizeof(nh[1]));
 	xo_ft_dump(sc, "flow-create", fc, sizeof(fc));
 	device_printf(sc->dev,
-	    "ft: offloaded conn %u orig id %u rev %u reply id %u rev %u%s "
+	    "ft: offloaded slot %u conn %u orig id %u rev %u reply id %u rev %u%s "
 	    "%u.%u.%u.%u:%u > %u.%u.%u.%u:%u nat %u.%u.%u.%u:%u > %u.%u.%u.%u:%u "
-	    "frames %ju/%ju out if %d/%d\n",
-	    XO_FT_CONN_BASE, a.id, a.rev, b.id, b.rev, snat || dnat ? " (NAT)" : "",
+	    "frames %ju/%ju out if %d/%d vlan %u/%u mtu_if %u/%u mtu_nhop %u/%u\n",
+	    slot, conn, a.id, a.rev, b.id, b.rev, snat || dnat ? " (NAT)" : "",
 	    a.src[0], a.src[1], a.src[2], a.src[3], a.sport,
 	    a.dst[0], a.dst[1], a.dst[2], a.dst[3], a.dport,
 	    b.dst[0], b.dst[1], b.dst[2], b.dst[3], b.dport,
 	    b.src[0], b.src[1], b.src[2], b.src[3], b.sport,
-	    (uintmax_t)a.frames, (uintmax_t)b.frames, ib, ia);
+	    (uintmax_t)a.frames, (uintmax_t)b.frames, ib, ia, a.vlan, b.vlan,
+	    ia >= 0 && ia < XO_PORT_MAX && sc->port[ia].ifp != NULL ? if_getmtu(sc->port[ia].ifp) : 0,
+	    ib >= 0 && ib < XO_PORT_MAX && sc->port[ib].ifp != NULL ? if_getmtu(sc->port[ib].ifp) : 0,
+	    nh_mtu0, nh_mtu1);
 	return (0);
 }
 
@@ -3321,7 +3718,7 @@ xo_sysctl_ft_add(SYSCTL_HANDLER_ARGS)
 	if (xo_ft_delay_ms > 0)
 		pause_sbt("xoftd", (sbintime_t)xo_ft_delay_ms * SBT_1MS, 0, C_HARDCLOCK);
 	sx_xlock(&sc->lock);
-	error = xo_ft_add(sc);
+	error = xo_ft_add(sc, 0);
 	sx_xunlock(&sc->lock);
 	return (error);
 }
@@ -3346,11 +3743,11 @@ xo_sysctl_ft_del(SYSCTL_HANDLER_ARGS)
 	if (!sc->rpc_ready || !sc->plat_known)
 		error = ENOENT;
 	else {
-		if (sc->ft_used)
-			xo_ft_teardown(sc);
+		if (sc->ft_used[0])
+			xo_ft_teardown(sc, 0);
 		else
-			xo_ft_reclaim_conn(sc);
-		device_printf(sc->dev, "ft: released conn %u\n", XO_FT_CONN_BASE);
+			xo_ft_reclaim_conn(sc, 0);
+		device_printf(sc->dev, "ft: released slot 0 conn %u\n", XO_FT_CONN_AT(0));
 	}
 	sx_xunlock(&sc->lock);
 	return (error);
@@ -3367,11 +3764,22 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	if (error != 0)
 		return (error);
 	sbuf_new_for_sysctl(&sb, NULL, 256, req);
+	{
+		uint32_t used = xo_ft_used_count(sc);
+
 	sbuf_printf(&sb, "conn_used=%u conn_total=%u nhop_used=%u nhop_total=%u programmed=%u failed=%u "
-	    "reclaimed=%u rearmed=0 revived=%u ft=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
-	    sc->ft_used ? 1 : 0, sc->plat_known ? sc->plat_conn : 0, sc->ft_used ? 2 : 0,
-	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed, sc->ft_reclaimed,
-	    sc->ft_revived, xo_ft, sc->offload_on, sc->fw_cfg);
+	    "fail_nhop0=%u fail_nhop1=%u fail_flow_create=%u fail_verify=%u fail_other=%u "
+	    "last_fail_step=%s last_fail_slot=%u last_fail_conn=%u last_fail_err=%d "
+	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u replaced=%u "
+	    "ft=%d ft_auto=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
+	    used, sc->plat_known ? sc->plat_conn : 0, used * 2,
+	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed,
+	    sc->ft_fail_nhop0, sc->ft_fail_nhop1, sc->ft_fail_flow_create, sc->ft_fail_verify,
+	    sc->ft_fail_other, sc->ft_last_step, sc->ft_last_slot, sc->ft_last_conn, sc->ft_last_err,
+	    sc->ft_reclaimed,
+	    sc->ft_revived, sc->ft_auto_added, sc->ft_auto_released, sc->ft_auto_failed,
+	    sc->ft_pair_refused, sc->ft_closed, sc->ft_reident, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
+	}
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
 	return (error);
@@ -3469,25 +3877,32 @@ xo_ft_rearm_task(void *arg, int pending __unused)
 {
 	struct xo_softc *sc = arg;
 	uint8_t m[XO_FT_MFLOW_LEN];
-	uint32_t i;
+	uint32_t slot, i;
 	int err;
+	bool any = false;
 
 	if (sc->stopping)
 		return;
 	sx_xlock(&sc->lock);
-	if (sc->ft_used && sc->rpc_ready) {
-		for (i = 0; i < 2; i++) {
-			if (sc->ft_stage_dir == (int)i)
+	if (sc->rpc_ready) {
+		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+			if (!sc->ft_used[slot])
 				continue;
-			xo_ft_mflow(m, sc->ft_id[i], sc->ft_rev[i], i, XO_FT_CONN_BASE,
-			    XO_FT_NHOP_BASE + i, false);
-			err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
-			if (err != 0 || xo_ft_debug)
-				device_printf(sc->dev, "ft: rearm id %u rc %d\n", sc->ft_id[i], err);
+			any = true;
+			for (i = 0; i < 2; i++) {
+				if (sc->ft_stage_dir[slot] == (int)i)
+					continue;
+				xo_ft_mflow(m, sc->ft_id[slot][i], sc->ft_rev[slot][i], i,
+				    XO_FT_CONN_AT(slot), XO_FT_NHOP_AT(slot, i), false);
+				err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
+				if (err != 0 || xo_ft_debug)
+					device_printf(sc->dev, "ft: slot %u rearm id %u rc %d\n",
+					    slot, sc->ft_id[slot][i], err);
+			}
 		}
 	}
 	sx_xunlock(&sc->lock);
-	if (sc->ft_used && !sc->stopping && xo_ft_rearm_s > 0)
+	if (any && !sc->stopping && xo_ft_rearm_s > 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->rearm, xo_ft_rearm_s * hz);
 }
 
@@ -3497,21 +3912,26 @@ xo_ft_stage_task(void *arg, int pending __unused)
 {
 	struct xo_softc *sc = arg;
 	uint8_t m[XO_FT_MFLOW_LEN];
+	uint32_t slot;
 	int dir, err;
 
 	if (sc->stopping)
 		return;
 	sx_xlock(&sc->lock);
-	dir = sc->ft_stage_dir;
-	if (sc->ft_used && sc->rpc_ready && (dir == 0 || dir == 1)) {
-		xo_ft_mflow(m, sc->ft_id[dir], sc->ft_rev[dir], dir, XO_FT_CONN_BASE,
-		    XO_FT_NHOP_BASE + dir, false);
-		err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
-		if (err == 0)
-			err = xo_ft_check_mflow(sc, m, true);
-		sc->ft_stage_dir = -1;
-		device_printf(sc->dev, "ft: stage 2: %s direction id %u attached, rc %d\n",
-		    dir == 0 ? "orig" : "reply", sc->ft_id[dir], err);
+	if (sc->rpc_ready) {
+		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+			dir = sc->ft_stage_dir[slot];
+			if (!sc->ft_used[slot] || (dir != 0 && dir != 1))
+				continue;
+			xo_ft_mflow(m, sc->ft_id[slot][dir], sc->ft_rev[slot][dir], dir,
+			    XO_FT_CONN_AT(slot), XO_FT_NHOP_AT(slot, dir), false);
+			err = xo_rpc_submit(sc, RPC_CMD_MFLOW_PROGRAM, m, sizeof(m));
+			if (err == 0)
+				err = xo_ft_check_mflow(sc, m, true);
+			sc->ft_stage_dir[slot] = -1;
+			device_printf(sc->dev, "ft: slot %u stage 2: %s direction id %u attached, rc %d\n",
+			    slot, dir == 0 ? "orig" : "reply", sc->ft_id[slot][dir], err);
+		}
 	}
 	sx_xunlock(&sc->lock);
 }
@@ -3523,44 +3943,185 @@ xo_ft_revive_task(void *arg, int pending __unused)
 	struct xo_softc *sc = arg;
 	const uint8_t *entry;
 	uint8_t fc[XO_FT_FLOW_LEN];
+	uint32_t slot, conn;
 	uint32_t flags, retrans;
-	int err, next = 0;
+	bool state_revive;
+	int err, next = 0, want;
 
 	if (sc->stopping)
 		return;
 	sx_xlock(&sc->lock);
-	if (sc->ft_used && sc->rpc_ready && xo_ft_revive != 0) {
-		next = (u_int)(ticks - sc->ft_add_ticks) < (u_int)(XO_FT_REVIVE_FAST_S * hz) ?
-		    imax(hz / 10, 1) : hz;
-		if (xo_ft_conn_read(sc, XO_FT_CONN_BASE, &entry) == 0 &&
-		    (le32dec(entry) >> 30) == XO_FT_CONN_PENDING) {
-			flags = le32dec(entry);
-			retrans = entry[XO_FT_CONN_AT_RETRANS];
-			if ((flags & 0xffff) == XO_FT_CONN_REV && retrans >= XO_FT_MAX_RETRANS) {
-				memcpy(fc, sc->ft_fc, sizeof(fc));
-				le32enc(fc + XO_FT_FLOW_OFF_VALID, 0);
-				err = xo_rpc_submit(sc, RPC_CMD_FLOW_CREATE_FP, fc, sizeof(fc));
-				if (err == 0)
-					sc->ft_revived++;
-				/* A cut-in makes its own repeats: wait longer while they keep coming. */
-				sc->ft_rv_wait = (u_int)(ticks - sc->ft_rv_last) < (u_int)hz ?
-				    imin(imax(sc->ft_rv_wait * 2, imax(hz / 50, 1)), hz) :
-				    imax(hz / 50, 1);
-				sc->ft_rv_last = ticks;
-				next = sc->ft_rv_wait;
-				if (err != 0 || xo_ft_debug != 0 || sc->ft_rv_seen < 3)
-					device_printf(sc->dev, "ft: revive conn %u rc %d, %u repeats, "
-					    "next look in %d ms\n", XO_FT_CONN_BASE, err, retrans,
-					    next * 1000 / hz);
-			} else if (xo_ft_debug != 0 || sc->ft_rv_seen < 3)
-				device_printf(sc->dev, "ft: conn %u given back, flags %#010x, %u repeats: "
-				    "not revived\n", XO_FT_CONN_BASE, flags, retrans);
-			sc->ft_rv_seen++;
+	if (sc->rpc_ready && xo_ft_revive != 0) {
+		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+			if (!sc->ft_used[slot])
+				continue;
+			want = (u_int)(ticks - sc->ft_add_ticks[slot]) < (u_int)(XO_FT_REVIVE_FAST_S * hz) ?
+			    imax(hz / 10, 1) : hz;
+			conn = XO_FT_CONN_AT(slot);
+			if (xo_ft_conn_read(sc, conn, &entry) == 0 &&
+			    (le32dec(entry) >> 30) == XO_FT_CONN_PENDING) {
+				flags = le32dec(entry);
+				retrans = entry[XO_FT_CONN_AT_RETRANS];
+				if (xo_ft_close_release != 0 && xo_ft_pair_closed(sc, slot)) {
+					xo_ft_teardown(sc, slot);
+					sc->ft_auto_released++;
+					sc->ft_closed++;
+					device_printf(sc->dev,
+					    "ft: slot %u conn %u closed by its ends, released\n",
+					    slot, conn);
+					continue;
+				}
+				state_revive = flags == XO_FT_STATE_GIVEN_BACK;
+				if (((flags & 0xffff) == XO_FT_CONN_REV &&
+				    retrans >= XO_FT_MAX_RETRANS) || state_revive) {
+					memcpy(fc, sc->ft_fc[slot], sizeof(fc));
+					le32enc(fc + XO_FT_FLOW_OFF_VALID, 0);
+					err = xo_rpc_submit(sc, RPC_CMD_FLOW_CREATE_FP, fc, sizeof(fc));
+					if (err == 0)
+						sc->ft_revived++;
+					sc->ft_rv_wait[slot] = (u_int)(ticks - sc->ft_rv_last[slot]) < (u_int)hz ?
+					    imin(imax(sc->ft_rv_wait[slot] * 2, imax(hz / 50, 1)), hz) :
+					    imax(hz / 50, 1);
+					sc->ft_rv_last[slot] = ticks;
+					want = sc->ft_rv_wait[slot];
+					if (err != 0 || xo_ft_debug != 0 || sc->ft_rv_seen[slot] < 3)
+						device_printf(sc->dev,
+						    "ft: slot %u revive conn %u rc %d, state %#010x, %u repeats, next look in %d ms\n",
+						    slot, conn, err, flags, retrans, want * 1000 / hz);
+				} else if (xo_ft_debug != 0 || sc->ft_rv_seen[slot] < 3)
+					device_printf(sc->dev,
+					    "ft: slot %u conn %u given back, flags %#010x, %u repeats: not revived\n",
+					    slot, conn, flags, retrans);
+				sc->ft_rv_seen[slot]++;
+			}
+			if (next == 0 || want < next)
+				next = want;
 		}
 	}
 	sx_xunlock(&sc->lock);
 	if (next > 0 && !sc->stopping)
 		taskqueue_enqueue_timeout(sc->tq, &sc->revive, next);
+}
+
+/*
+ * The slot that already carries this connection under other flow ids, or -1. The NPU gives a
+ * connection new ids when it returns to the host path, so the ids alone do not show it.
+ */
+static int
+xo_ft_slot_same_conn(struct xo_softc *sc, const struct xo_ft_slot *a)
+{
+	const uint8_t *nat;
+	uint32_t slot;
+
+	for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		if (!sc->ft_used[slot])
+			continue;
+		nat = sc->ft_fc[slot] + XO_FT_FLOW_OFF_NAT;
+		if (memcmp(nat, a->src, 4) == 0 && memcmp(nat + 4, a->dst, 4) == 0 &&
+		    be16dec(nat + 16) == a->dport && be16dec(nat + 18) == a->sport)
+			return ((int)slot);
+	}
+	return (-1);
+}
+
+static void
+xo_ft_auto_task(void *arg, int pending __unused)
+{
+	struct xo_softc *sc = arg;
+	const uint8_t *entry;
+	struct xo_ft_slot cand_a, cand_b;
+	uint32_t slot;
+	uint32_t flags;
+	int err, next, victim, victim_age;
+	bool released = false;
+
+	if (sc->stopping)
+		return;
+	next = imax(xo_ft_auto_ms * hz / 1000, 1);
+	sx_xlock(&sc->lock);
+	if (sc->rpc_ready && sc->offload_on && xo_ft != 0 && xo_ft_auto != 0) {
+		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+			if (!sc->ft_used[slot])
+				continue;
+			released = false;
+			err = xo_ft_conn_read(sc, XO_FT_CONN_AT(slot), &entry);
+			if (err == 0) {
+				flags = le32dec(entry);
+				if ((flags >> 30) != XO_FT_CONN_ACTIVE) {
+					if (xo_ft_revive != 0 && flags == XO_FT_STATE_GIVEN_BACK &&
+					    sc->ft_rv_seen[slot] < (uint32_t)imax(xo_ft_gb_hold_seen, 0))
+						continue;
+					xo_ft_teardown(sc, slot);
+					sc->ft_auto_released++;
+					released = true;
+					device_printf(sc->dev, "ft: auto released slot %u conn %u, state %#010x\n",
+					    slot, XO_FT_CONN_AT(slot), flags);
+				}
+			}
+			if (!released && xo_ft_auto_idle_ms > 0 &&
+			    (u_int)(ticks - sc->ft_add_ticks[slot]) >= (u_int)hz &&
+			    xo_ft_pair_idle(sc, slot, xo_ft_auto_idle_ms)) {
+				xo_ft_teardown(sc, slot);
+				sc->ft_auto_released++;
+				released = true;
+				device_printf(sc->dev, "ft: auto released slot %u conn %u, idle >= %d ms\n",
+				    slot, XO_FT_CONN_AT(slot), xo_ft_auto_idle_ms);
+			}
+			if (!released && xo_ft_auto_stale_ms > 0 &&
+			    (u_int)(ticks - sc->ft_add_ticks[slot]) >= (u_int)hz &&
+			    xo_ft_pair_idle(sc, slot, xo_ft_auto_stale_ms)) {
+				xo_ft_teardown(sc, slot);
+				sc->ft_auto_released++;
+				released = true;
+				device_printf(sc->dev, "ft: auto released slot %u conn %u, stale >= %d ms\n",
+				    slot, XO_FT_CONN_AT(slot), xo_ft_auto_stale_ms);
+			}
+		}
+		/* a connection back on the host path under new ids: its old slot forwards nothing */
+		while (xo_ft_pick(sc, &cand_a, &cand_b) &&
+		    (victim = xo_ft_slot_same_conn(sc, &cand_a)) >= 0) {
+			xo_ft_teardown(sc, (uint32_t)victim);
+			sc->ft_auto_released++;
+			sc->ft_reident++;
+			device_printf(sc->dev,
+			    "ft: slot %d conn %u is back on the host path as ids %u/%u, replacing\n",
+			    victim, XO_FT_CONN_AT(victim), cand_a.id, cand_b.id);
+			if (xo_ft_add(sc, (uint32_t)victim) == 0)
+				sc->ft_auto_added++;
+			else
+				break;
+		}
+		if (xo_ft_auto_rotate_ms > 0 && xo_ft_used_count(sc) >= XO_FT_SLOTS &&
+		    xo_ft_pick(sc, &cand_a, &cand_b)) {
+			victim = xo_ft_oldest_slot(sc, &victim_age);
+			if (victim >= 0 && victim_age >= xo_ft_auto_rotate_ms) {
+				xo_ft_teardown(sc, (uint32_t)victim);
+				sc->ft_auto_released++;
+				device_printf(sc->dev,
+				    "ft: auto rotated slot %d conn %u, age %d ms (table full, new pair waiting)\n",
+				    victim, XO_FT_CONN_AT(victim), victim_age);
+			}
+		}
+		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+			if (sc->ft_used[slot])
+				continue;
+			err = xo_ft_add(sc, slot);
+			if (err == 0) {
+				sc->ft_auto_added++;
+			} else {
+				if (err != ENOENT && err != EBUSY && err != EAGAIN &&
+				    err != ESTALE && err != ENODEV) {
+					sc->ft_auto_failed++;
+					device_printf(sc->dev, "ft: auto add failed slot %u (%d)\n",
+					    slot, err);
+				}
+				break;
+			}
+		}
+	}
+	sx_xunlock(&sc->lock);
+	if (!sc->stopping && xo_ft_auto_ms > 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->autoft, next);
 }
 
 static void
@@ -3790,10 +4351,18 @@ xo_attach(device_t dev)
 	TIMEOUT_TASK_INIT(sc->tq, &sc->rearm, 0, xo_ft_rearm_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->revive, 0, xo_ft_revive_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->stage, 0, xo_ft_stage_task, sc);
+	TIMEOUT_TASK_INIT(sc->tq, &sc->autoft, 0, xo_ft_auto_task, sc);
 	TIMEOUT_TASK_INIT(sc->tq, &sc->bridge, 0, xo_bridge_task, sc);
-	sc->ft_stage_dir = -1;
+	{
+		uint32_t slot;
+
+		for (slot = 0; slot < XO_FT_SLOTS; slot++)
+			sc->ft_stage_dir[slot] = -1;
+	}
 	if (xo_health_s > 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->health, xo_health_s * hz);
+	if (xo_ft_auto_ms > 0)
+		taskqueue_enqueue_timeout(sc->tq, &sc->autoft, imax(xo_ft_auto_ms * hz / 1000, 1));
 	xo_msix_hook(sc);
 	if (xo_dp_debug != 0) {
 		sc->dp_debug = 1;
@@ -3838,6 +4407,8 @@ xo_detach(device_t dev)
 		taskqueue_drain_timeout(sc->tq, &sc->revive);
 	while (taskqueue_cancel_timeout(sc->tq, &sc->stage, NULL) != 0)
 		taskqueue_drain_timeout(sc->tq, &sc->stage);
+	while (taskqueue_cancel_timeout(sc->tq, &sc->autoft, NULL) != 0)
+		taskqueue_drain_timeout(sc->tq, &sc->autoft);
 	while (taskqueue_cancel_timeout(sc->tq, &sc->bridge, NULL) != 0)
 		taskqueue_drain_timeout(sc->tq, &sc->bridge);
 	taskqueue_free(sc->tq);

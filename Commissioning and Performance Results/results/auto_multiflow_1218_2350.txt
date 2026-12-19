@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# 2026 turtle2a <354865938+turtle2a@users.noreply.github.com>
+# Automatic flow offload, several connections at once, 18 Dec, full rate, through outbound NAT.
+# Client on LAN bridge port octep3, shown as 203.0.113.12; iperf3 server on the WAN side behind
+# octep1, shown as 198.51.100.1; the firewall's WAN address as 198.51.100.9.
+# Client:  iperf3 -c 198.51.100.1 -B 203.0.113.12 -t 50 -P <streams>
+# Check:   sh tests/scripts/pf-ft-multiflow-check.sh 35 7   (NPU counters every 5 s for 35 s)
+# wire = packets received from the wire, wire_to_wire = forwarded by the NPU, host = passed to pfSense.
+
+== before the pairing fix: four streams, each joined to the same reply flow and translated port
+ft: offloaded slot 0 conn 10000 orig id 1017 rev 0 reply id 949 rev 0 (NAT) 203.0.113.12:58813 > 198.51.100.1:5201 nat 198.51.100.9:1515 > 198.51.100.1:5201
+ft: offloaded slot 1 conn 10001 orig id 647 rev 0 reply id 949 rev 0 (NAT) 203.0.113.12:34911 > 198.51.100.1:5201 nat 198.51.100.9:1515 > 198.51.100.1:5201
+ft: offloaded slot 2 conn 10002 orig id 950 rev 0 reply id 949 rev 0 (NAT) 203.0.113.12:58655 > 198.51.100.1:5201 nat 198.51.100.9:1515 > 198.51.100.1:5201
+window: wire=3887838 wire_to_wire=2045389 host=1842456 share=52%
+VERDICT: PARTIAL - multiple slots seen but offload share unstable (share=52%)
+
+== pairing checked against pf (hw.xgs_octep.ft_auto_pf_pair=1), 4 streams started at READY, 4 slots
+sample 1/7 (+5s): conn_used=4 wire=255727 wire_to_wire=136971 (53%) host=118747
+sample 2/7 (+10s): conn_used=4 wire=702849 wire_to_wire=702793 (99%) host=54
+sample 3/7 (+15s): conn_used=4 wire=701811 wire_to_wire=701774 (99%) host=37
+sample 4/7 (+20s): conn_used=4 wire=703384 wire_to_wire=703253 (99%) host=131
+sample 5/7 (+25s): conn_used=4 wire=731121 wire_to_wire=731047 (99%) host=74
+sample 6/7 (+30s): conn_used=4 wire=703549 wire_to_wire=703269 (99%) host=280
+sample 7/7 (+35s): conn_used=4 wire=702086 wire_to_wire=702050 (99%) host=35
+window: wire=4500527 wire_to_wire=4381157 host=119358 share=97%
+VERDICT: PASS - multiflow offload active (max conn_used=4, share=97%)
+$ sysctl -n dev.xgs_octep.0.alloc
+conn_used=4 ... programmed=4 failed=0 ... revived=0 auto_added=4 auto_released=0 auto_failed=0 pair_refused=20
+ft: offloaded slot 0 ... 203.0.113.12:47085 > 198.51.100.1:5201 nat 198.51.100.9:39544 > 198.51.100.1:5201 frames 12524/12524
+ft: offloaded slot 1 ... 203.0.113.12:47261 > 198.51.100.1:5201 nat 198.51.100.9:19027 > 198.51.100.1:5201 frames 13531/13505
+ft: offloaded slot 2 ... 203.0.113.12:38815 > 198.51.100.1:5201 nat 198.51.100.9:20306 > 198.51.100.1:5201 frames 14573/9885
+ft: offloaded slot 3 ... 203.0.113.12:36711 > 198.51.100.1:5201 nat 198.51.100.9:10215 > 198.51.100.1:5201 frames 10889/10889
+
+== same build, 4 streams already handed over when the check started
+window: wire=4749348 wire_to_wire=4749128 host=219 share=99%
+VERDICT: PASS - multiflow offload active (max conn_used=4, share=99%)
+
+== slot freed when its connection closes (hw.xgs_octep.ft_close_release=1), after 4 streams of 20 s ended
+ft: slot 0 conn 10000 closed by its ends, released
+ft: slot 1 conn 10001 closed by its ends, released
+ft: slot 2 conn 10002 closed by its ends, released
+ft: slot 3 conn 10003 closed by its ends, released
+$ sysctl -n dev.xgs_octep.0.alloc
+conn_used=0 ... programmed=4 failed=0 ... revived=0 auto_added=4 auto_released=4 auto_failed=0 pair_refused=20 closed=4
+
+== fault seen once on that build: one stream handed back by the NPU at the hand-over
+ft: slot 2 conn 10002 given back at cut-in, reviving
+ft: slot 2 revive conn 10002 rc 0, state 0x80500001, 10 repeats, next look in 20 ms
+ft: auto rotated slot 0 conn 10000, age 15287 ms (table full, new pair waiting)
+ft: auto rotated slot 1 conn 10001, age 16301 ms (table full, new pair waiting)
+ft: auto rotated slot 2 conn 10002, age 17309 ms (table full, new pair waiting)
+sample 2/7 (+10s): conn_used=4 wire=669547 wire_to_wire=508252 (75%) host=161295
+sample 3/7 (+15s): conn_used=4 wire=703193 wire_to_wire=578343 (82%) host=124804
+sample 4/7 (+20s): conn_used=4 wire=703384 wire_to_wire=533041 (75%) host=170387
+sample 5/7 (+25s): conn_used=4 wire=704209 wire_to_wire=564881 (80%) host=139330
+VERDICT: PARTIAL - multiple slots seen but offload share unstable (share=78%)
+iperf3: [SUM] 0.00-20.00 sec 1.91 GBytes 819 Mbits/sec 27 retransmits
+# The stream stayed on the host path under new flow ids and read as a new connection, so live
+# slots were rotated out for it. The next build replaces the slot of the same connection first;
+# no hand-back happened in the runs below, so that change has not yet been seen to act.
+
+== 8 slots, 8 streams started at READY
+sample 1/7 (+5s): conn_used=8 wire=463931 wire_to_wire=337841 (72%) host=126090
+sample 2/7 (+10s): conn_used=8 wire=700539 wire_to_wire=700506 (99%) host=40
+sample 3/7 (+15s): conn_used=8 wire=693747 wire_to_wire=693707 (99%) host=46
+sample 4/7 (+20s): conn_used=8 wire=700898 wire_to_wire=700865 (99%) host=32
+sample 5/7 (+25s): conn_used=8 wire=694068 wire_to_wire=694037 (99%) host=32
+sample 6/7 (+30s): conn_used=8 wire=700245 wire_to_wire=700209 (99%) host=36
+sample 7/7 (+35s): conn_used=8 wire=692807 wire_to_wire=692735 (99%) host=72
+window: wire=4646235 wire_to_wire=4519900 host=126348 share=97%
+VERDICT: PASS - multiflow offload active (max conn_used=8, share=97%)
+conn_used=8 ... programmed=8 failed=0 ... revived=0 auto_added=8 auto_released=0 auto_failed=0 pair_refused=224 closed=0 replaced=0
+
+== 32 slots, 16 streams already handed over when the check started
+sample 1/7 (+5s): conn_used=16 wire=681639 wire_to_wire=681580 (99%) host=40
+sample 7/7 (+35s): conn_used=16 wire=694441 wire_to_wire=694401 (99%) host=37
+window: wire=4824228 wire_to_wire=4823919 host=288 share=99%
+VERDICT: PASS - multiflow offload active (max conn_used=16, share=99%)
+conn_used=16 ... programmed=16 failed=0 ... revived=0 auto_added=16 auto_released=0 pair_refused=1600 closed=0 replaced=0
+after the streams ended:
+conn_used=0 ... programmed=16 failed=0 ... revived=0 auto_added=16 auto_released=16 pair_refused=1600 closed=16 replaced=0
+
+== 32 slots, 32 streams started at READY
+sample 1/7 (+5s): conn_used=32 wire=363176 wire_to_wire=114136 (31%) host=249008
+sample 2/7 (+10s): conn_used=32 wire=657465 wire_to_wire=657112 (99%) host=385
+sample 3/7 (+15s): conn_used=32 wire=664328 wire_to_wire=664274 (99%) host=54
+sample 4/7 (+20s): conn_used=32 wire=674867 wire_to_wire=674808 (99%) host=59
+sample 5/7 (+25s): conn_used=32 wire=671489 wire_to_wire=671432 (99%) host=64
+sample 6/7 (+30s): conn_used=32 wire=676643 wire_to_wire=676588 (99%) host=55
+sample 7/7 (+35s): conn_used=32 wire=670946 wire_to_wire=670891 (99%) host=55
+window: wire=4378914 wire_to_wire=4129241 host=249680 share=94%
+VERDICT: PASS - multiflow offload active (max conn_used=32, share=94%)
+conn_used=32 ... programmed=48 failed=0 ... revived=0 auto_added=48 auto_released=16 auto_failed=0 pair_refused=12479 closed=16 replaced=0
