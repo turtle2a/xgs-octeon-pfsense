@@ -129,6 +129,7 @@ include("head.inc");
 				<tr><td><?=gettext("License")?></td><td><?=gettext("GPL-2.0-or-later (driver/kernel sources); project code and scripts \xc2\xa9 turtle2a")?></td></tr>
 			</tbody>
 		</table>
+		<div class="alert alert-warning"><strong><?=gettext("Back up your pfSense configuration before updating (Diagnostics > Backup & Restore). An update may change the System Tunables and the boot loader settings.")?></strong></div>
 		<form method="post" action="xgs_repo_update.php">
 			<button class="btn btn-default btn-sm" name="action" value="check"><?=gettext("Check for updates")?></button>
 			<button class="btn btn-primary btn-sm" name="action" value="update"><?=gettext("Pull & install updates")?></button>
