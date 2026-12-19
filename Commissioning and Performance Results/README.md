@@ -25,29 +25,7 @@ Test set-up: LAN client on `octep6`, iperf3 server on the WAN side behind `octep
 | Throughput on the host path (flow not offloaded), same day | 729 Mbit/s over 70 s, 196 retransmits |
 | MSI-X | **Pass:** 24 messages, 4 ring vectors hooked and counting |
 | Offloaded connection returning to the host, or closing | **Fault with pf's normal state tracking:** pf does not follow an offloaded connection, so it rejects its packets (state-mismatch); the transfer itself completes. **Pass with `hw.xgs_octep.ft_pf_sloppy=1`** and pf's rules left strict: the driver marked the connection's two states sloppy, the connection closed while on the NPU, state-mismatch 0 before and after, in two runs ([result](results/pfsloppy_1215_1233.txt)); the setting also applies from `/boot/loader.conf.local` ([result](results/pfsloppy_boot_1215_1258.txt)). **Pass with sloppy state set by hand** on the LAN rule and on a floating pass-out rule ([result](results/sloppy_1215_1210.txt)) |
-| Automatic offload of new connections, several at once (18 December) | **Pass:** 4, 8, 16 and 32 parallel TCP streams through NAT, every stream handed to the NPU by the driver itself; 99% of the packets forwarded by the NPU once handed over, 94 to 97% over 35 s when the streams start inside the window ([result](results/auto_multiflow_1218_2350.txt)). One run each at 8, 16 and 32 |
-| Slot freed when its connection closes (18 December) | **Pass:** 4 of 4 and 16 of 16 slots freed after the streams ended |
-| Not tested | Download direction, UDP, bridge Port 1 after the bridge build, automatic offload of connections without NAT, iperf3 rate and retransmits per stream in the automatic runs |
-
-## Automatic offload, several connections, 18 December 2026
-
-Test set-up: client on a LAN bridge port (`octep3`), iperf3 server on the WAN side behind `octep1`, through the firewall and outbound NAT, `iperf3 -P <streams>`. Nothing is added by hand: `hw.xgs_octep.ft_auto=1`. The check is `tests/scripts/pf-ft-multiflow-check.sh 35 7`, which reads the NPU's counters every 5 s for 35 s. All runs are in [one result file](results/auto_multiflow_1218_2350.txt).
-
-| Build | What was added | Streams | Result |
-| --- | --- | ---: | --- |
-| before | Reply flow joined to an original by server address and port | 4 | Fail, 52%: three streams were joined to the same reply flow and translated port, and live slots were rotated out every 15 s |
-| pairing | A pair through NAT is accepted only when pf's state joins its two directions (`hw.xgs_octep.ft_auto_pf_pair`); one flow per slot | 4 | Pass twice: 97% with the hand-over inside the window (first 5 s 53%, then 99%), 99% with the streams already handed over (219 of 4,749,348 packets to the host) |
-| close | A slot is freed when its connection closes (`hw.xgs_octep.ft_close_release`) | 4 | Pass: 4 of 4 slots freed. **Fault seen once:** one stream was handed back by the NPU at the hand-over, stayed on the host path, and live slots were rotated out for it; 78%, iperf3 819 Mbit/s in total, 27 retransmits |
-| replace | The slot of a connection that returns to the host path under new flow ids is replaced first | 4 | Pass, 99% (263 of 4,884,376 packets to the host). No hand-back happened in this or the later runs, so the change has not yet been seen to act |
-| 8 slots | Eight connections at once | 8 | Pass, 97% (first 5 s 72%, then 99%) |
-| 32 slots | 32 connections at once | 16 | Pass, 99% (streams already handed over); 16 of 16 slots freed after the end |
-| 32 slots | | 32 | Pass, 94% (first 5 s 31%, then 99%); all 32 handed over in the first 10 s |
-
-Notes:
-
-- The share counts every packet the NPU received in the window. A connection to the appliance itself (an iperf3 server on the firewall's own bridge address, for example) can never be forwarded by the NPU and counts as host traffic; a second stream of that kind held the share at 67 to 68% in earlier runs of the same day, whatever the driver did.
-- The first 5 s of a run that starts inside the window are the streams on the host path before the hand-over.
-- The appliance ran with these pfSense tunables set by its owner, not by the install: `kern.ipc.nmbclusters` 1000000, `kern.ipc.nmbjumbop` 524288, `net.isr.maxthreads` 4, `net.isr.dispatch` direct, `net.inet.ip.intr_queue_maxlen` 3096.
+| Not tested | Automatic offload of new connections, more than one flow on the NPU at once, download direction, UDP, bridge Port 1 after the bridge build |
 
 ## Summary by build
 

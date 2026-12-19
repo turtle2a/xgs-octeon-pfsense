@@ -27,14 +27,8 @@ fi
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 PRE=${HERE}/prebuilt/xgs_octep.ko
-SRC=${HERE}/xgs_octep.c
 if [ ! -f "${PRE}" ]; then
 	[ -f "${SYSDIR}/sys/param.h" ] || { echo "no kernel sources at ${SYSDIR}; run: sh ${TOP}/fetch-sources.sh" >&2; exit 1; }
-fi
-# The source the prebuilt module was built from is recorded beside it. File times say nothing after a clone.
-if [ -f "${PRE}" ] && [ -f "${SRC}" ] && [ -f "${PRE}.src.sha256" ] &&
-    [ "$(/sbin/sha256 -q "${SRC}")" != "$(cat "${PRE}.src.sha256")" ]; then
-	echo "note: prebuilt xgs_octep.ko was not built from this copy of xgs_octep.c; the prebuilt module is installed" >&2
 fi
 /usr/sbin/pciconf -l | grep -qE 'chip=0xa300177d|vendor=0x177d[[:space:]]+device=0xa300' ||
 	{ echo "no OCTEON TX (177d:a300) found; this is for the XGS 2300" >&2; exit 1; }
@@ -84,7 +78,7 @@ if [ "${BOOT}" -eq 1 ]; then
 	if [ "${FLOW}" -eq 1 ]; then
 		# A line that is already there is left as it is, so ft="0" keeps flow offload off.
 		ADDED=0
-		for kv in 'hw.xgs_octep.ft="1"' 'hw.xgs_octep.ft_auto="1"' 'hw.xgs_octep.ft_delay_ms="100"' 'hw.xgs_octep.ft_pf_sloppy="1"'; do
+		for kv in 'hw.xgs_octep.ft="1"' 'hw.xgs_octep.ft_delay_ms="100"' 'hw.xgs_octep.ft_pf_sloppy="1"'; do
 			if ! grep -q "^${kv%%=*}=" "${LC}"; then
 				[ "${ADDED}" -eq 1 ] || cp -p "${LC}" "${LC}.xgs-flow-$(date +%Y%m%d-%H%M%S)"
 				echo "${kv}" >> "${LC}"

@@ -1,9 +1,2 @@
 CHANGELOG.md
 tests/commissioning/local/
-TODO.md
-tests/changereviewlog.log
-driver/box-bundle/
-driver/xgs_octep.ko
-driver/xgs_octep.netmap-stub.ko
-driver/prebuilt/xgs_octep.ko.P2*
-driver/prebuilt/xgs_octep.ko.pre-*

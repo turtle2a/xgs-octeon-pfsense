@@ -60,7 +60,7 @@ The full list of appliances is in
 | `octep0..11` interfaces, RX, TX, ping, NAT | working (Port1 verified by capture) |
 | Firmware offload gate on at boot (`offload=1 fw_cfg=0x3`) | on, verified |
 | iperf through the firewall, no accel, 0 retries | OK (Task 5) |
-| Flow offload / acceleration | **working, automatic**: the driver hands live TCP connections through NAT to the NPU by itself, up to 32 at once; 99% of the packets forwarded by the NPU once handed over, with 4, 8, 16 and 32 parallel streams ([results](Commissioning%20and%20Performance%20Results/README.md)). One flow added by hand: 933 to 944 Mbit/s once on the NPU (927 Mbit/s averaged over 120 s, hand-over included). Connections without NAT stay on the host path. See the pf note below |
+| Flow offload / acceleration | **working for one TCP flow added by hand**; `install.sh` turns the setting on, each flow is still handed over by hand: 99.7% or more of the packets forwarded by the NPU in nineteen runs, six of them from clients on LAN bridge ports, 933 to 944 Mbit/s once on the NPU (927 Mbit/s averaged over 120 s, hand-over included) ([results](Commissioning%20and%20Performance%20Results/README.md)). New connections are not offloaded automatically. See the pf note below |
 | SFP cages / 10G ports | not tested (Task 7) |
 | Real link state and media on `octepN` | not yet (media is fixed, status always active) |
 | Status page `xgs_octep_status.php` | working: banners, flow indicators, pcap, iperf (Task 10; under test) |
@@ -70,14 +70,13 @@ The full list of appliances is in
 
 pf does not see a connection's packets while the NPU forwards it, so with pf's normal state tracking it rejects them as out of sequence when the connection returns to the host or closes (`pfctl -si` counts them as state-mismatch). This only concerns flows that have been handed to the NPU.
 
-**The default install turns automatic flow offload on from boot.** `install.sh` writes these four lines to `/boot/loader.conf.local`, and they are the settings the flow offload results in this repository were taken with:
+**The default install allows flow hand-over from boot; each flow is still handed to the NPU by hand.** `install.sh` writes these three lines to `/boot/loader.conf.local`, and they are the settings the flow offload results in this repository were taken with:
 
     hw.xgs_octep.ft="1"
-    hw.xgs_octep.ft_auto="1"
     hw.xgs_octep.ft_delay_ms="100"
     hw.xgs_octep.ft_pf_sloppy="1"
 
-The install copies the file first and does not change a line that is already there; `install.sh --no-flow` leaves the four out. They take effect at the next boot. Until then `sysctl dev.xgs_octep.0.ft_add=1` answers "Operation not permitted", which means `hw.xgs_octep.ft` is 0; to turn them on without a reboot:
+The install copies the file first and does not change a line that is already there; `install.sh --no-flow` leaves the three out. They take effect at the next boot. Until then `sysctl dev.xgs_octep.0.ft_add=1` answers "Operation not permitted", which means `hw.xgs_octep.ft` is 0; to turn the three on without a reboot:
 
     sysctl hw.xgs_octep.ft=1 hw.xgs_octep.ft_delay_ms=100 hw.xgs_octep.ft_pf_sloppy=1
 
@@ -135,11 +134,7 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.portup` | 1 | no | raise every NPU port |
 | `hw.xgs_octep.ifaces` | 0 | `1` | create `octepN` interfaces and receive |
 | `hw.xgs_octep.tx` | 0 | `1` | transmit from `octepN` |
-| `hw.xgs_octep.ft` | 0 | `1` | allow handing TCP flows to the NPU (by the driver with `ft_auto`, or one by hand: `sysctl dev.xgs_octep.0.ft_add=1`, release with `ft_del=1`) |
-| `hw.xgs_octep.ft_auto` | 0 | `1` | the driver hands live TCP connections to the NPU by itself, up to 32 at once, and frees a slot when its connection closes |
-| `hw.xgs_octep.ft_auto_pf_pair` | 1 | no | a connection through NAT is handed over only when pf's state joins its two directions |
-| `hw.xgs_octep.ft_close_release` | 1 | no | free a slot when its connection closes |
-| `hw.xgs_octep.ft_auto_nonat` | 0 | no | also hand over connections without NAT (not yet tested) |
+| `hw.xgs_octep.ft` | 0 | `1` | allow handing one TCP flow to the NPU by hand (`sysctl dev.xgs_octep.0.ft_add=1`, release with `ft_del=1`) |
 | `hw.xgs_octep.ft_stage_ms` | 100 | no | gap between attaching the data direction of a flow and the other direction (0: both at once) |
 | `hw.xgs_octep.ft_revive` | 1 | no | put a connection the NPU hands back at cut-in back in place |
 | `hw.xgs_octep.ft_delay_ms` | 3500 | `100` | hold before a hand-over starts (0: none; the tests used 100) |
@@ -391,16 +386,16 @@ and the packets per second through the NPU and through the host for each
 sample, then a verdict. It only reads counters. Today it reports the host
 path: flow offload is not working yet (see Status).
 
-### NPU flow offload (automatic from boot)
+### NPU flow offload (allowed at boot, hand-over by hand)
 
-After `install.sh` and a reboot, the settings below are in place at every boot. A new TCP connection through NAT is forwarded by the host for its first second or two, then the driver hands it to the NPU:
+After `install.sh` and a reboot, the settings below are in place at every boot. They allow a flow to be handed to the NPU; they do not hand any flow over. Traffic is forwarded by the host until you hand a flow over:
 
 | At boot | Set by | Check |
 |---|---|---|
 | The firmware offload gate is on | the driver (`hw.xgs_octep.offload` defaults to 1) | `/sbin/sysctl dev.xgs_octep.0.status` shows `offload=1 fw_cfg=0x3` |
-| Automatic flow offload is on | `install.sh`, in `/boot/loader.conf.local` (`hw.xgs_octep.ft="1"`, `ft_auto="1"`, `ft_delay_ms="100"`, `ft_pf_sloppy="1"`) | `/sbin/sysctl hw.xgs_octep.ft hw.xgs_octep.ft_auto` shows 1 and 1; `/sbin/sysctl dev.xgs_octep.0.alloc` shows `conn_used=N` |
+| Handing flows to the NPU is allowed | `install.sh`, in `/boot/loader.conf.local` (`hw.xgs_octep.ft="1"`, `ft_delay_ms="100"`, `ft_pf_sloppy="1"`) | `/sbin/sysctl hw.xgs_octep.ft` shows 1 |
 
-Up to 32 connections are on the NPU at once; a slot is freed when its connection closes. Connections without NAT, and UDP, stay on the host path. One flow can still be handed over and taken back by hand:
+What is not automatic yet: the driver does not pick connections by itself. A running TCP flow goes to the NPU when you hand it over, and until then it is forwarded by the host:
 
     /sbin/sysctl dev.xgs_octep.0.ft_add=1     # hand the busiest running TCP flow to the NPU
     /sbin/sysctl dev.xgs_octep.0.ft_del=1     # take it back
@@ -504,7 +499,7 @@ install is tested on the XGS 2300 with pfSense CE 2.9.2 only.
 
 - Configure NAT, firewall and routing as on any pfSense install. The driver
   only provides the interfaces.
-- Flow offload: connections without NAT; more than 32 connections at once; the retransmits in the second of the hand-over; the download direction and UDP are not tested.
+- Flow offload: hand new connections to the NPU automatically (today one flow, by hand); more than one flow on the NPU at once; the retransmits in the second of the hand-over.
 - SFP cages and 10G ports (Task 7).
 - Real link polling and media on `octepN`.
 - LAN bridge: spanning tree on the members; rerun bridge Port 1 on the current driver.
