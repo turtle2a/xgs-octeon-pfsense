@@ -149,7 +149,8 @@ include("head.inc");
 			<div style="margin-bottom:8px">
 				<b><?=gettext("pfSense performance settings")?></b> <?=gettext("(boot loader lines and System Tunables), used by an update and by Apply:")?><br>
 				<label style="font-weight:normal"><input type="radio" name="tune" value="tuned" <?=xgs_tune_saved() === "tuned" ? "checked" : ""?>> <b><?=gettext("tuned")?></b> &ndash; <?=gettext("recommended: best performance, as used for the high-load tests")?></label><br>
-				<label style="font-weight:normal"><input type="radio" name="tune" value="no-tune" <?=xgs_tune_saved() === "no-tune" ? "checked" : ""?>> <b><?=gettext("no-tune")?></b> &ndash; <?=gettext("pfSense's own settings; takes the tuned values out again (reboot afterwards)")?></label>
+				<label style="font-weight:normal"><input type="radio" name="tune" value="no-tune" <?=xgs_tune_saved() === "no-tune" ? "checked" : ""?>> <b><?=gettext("no-tune")?></b> &ndash; <?=gettext("pfSense's own settings; takes the tuned values out again (reboot afterwards)")?></label><br>
+				<small><?=gettext("To get settings of your own back afterwards, restore your pfSense configuration backup (Diagnostics > Backup & Restore).")?></small>
 			</div>
 			<button class="btn btn-default btn-sm" name="action" value="check"><?=gettext("Check for updates")?></button>
 			<button class="btn btn-primary btn-sm" name="action" value="update"><?=gettext("Pull & install updates")?></button>

@@ -348,6 +348,7 @@ install asks one question each time it is run at a terminal:
     pfSense performance settings (boot loader lines and System Tunables; see README):
       1) tuned    RECOMMENDED: best performance, as used for the high-load tests
       2) no-tune  pfSense's own settings; takes the tuned values out again (reboot afterwards)
+      To get settings of your own back afterwards, restore your pfSense configuration backup.
     Choose 1 or 2 (Enter = 1, tuned, recommended):
 
 **1, tuned, is the recommended choice** and what Enter gives the first time;

@@ -34,6 +34,7 @@ if [ -z "${PICK}" ]; then
 		echo "pfSense performance settings (boot loader lines and System Tunables; see README):"
 		echo "  1) tuned    RECOMMENDED: best performance, as used for the high-load tests"
 		echo "  2) no-tune  pfSense's own settings; takes the tuned values out again (reboot afterwards)"
+		echo "  To get settings of your own back afterwards, restore your pfSense configuration backup."
 		if [ "${LAST}" = no-tune ]; then
 			printf "Choose 1 or 2 (1 is recommended; Enter = 2, no-tune, your last answer): "
 		else
