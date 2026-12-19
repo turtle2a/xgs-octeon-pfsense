@@ -14,7 +14,6 @@ LC=/boot/loader.conf.local
 KO=/boot/modules/xgs_octep.ko
 FILES="/usr/local/etc/rc.d/xgs_octep
 /usr/local/etc/xgs_octep.path
-/usr/local/etc/xgs_octep.tune
 /usr/local/www/xgs_octep_status.php
 /usr/local/www/xgs_repo_update.php
 /usr/local/www/xgs_lan_bridge.php
@@ -71,8 +70,6 @@ elif [ ! -x "${PHP}" ] || [ ! -f "${TOP}/uninstall_config.php" ] || [ ! -f /etc/
 	echo "WARNING: cannot clean the pfSense configuration (php or uninstall_config.php missing)."
 	echo "Unassign the octepN ports in Interfaces > Assignments before you restart."
 else
-	[ ! -f "${TOP}/install_tunables.php" ] || "${PHP}" -f "${TOP}/install_tunables.php" -- --remove ||
-		echo "WARNING: the tuned System Tunables could not be removed; see System > Advanced > System Tunables"
 	"${PHP}" -f "${TOP}/uninstall_config.php" octep
 	rc=$?
 	if [ "${rc}" -eq 1 ]; then

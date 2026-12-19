@@ -47,7 +47,7 @@ Notes:
 
 - The share counts every packet the NPU received in the window. A connection to the appliance itself (an iperf3 server on the firewall's own bridge address, for example) can never be forwarded by the NPU and counts as host traffic; a second stream of that kind held the share at 67 to 68% in earlier runs of the same day, whatever the driver did.
 - The first 5 s of a run that starts inside the window are the streams on the host path before the hand-over.
-- The appliance ran with no IDS and with some pfSense tunables changed from their defaults by its owner, not by the install; they are recommended for best performance and listed in the main [README](../README.md) under "Recommended pfSense tunables"; `install.sh` now sets them.
+- The appliance ran with these pfSense tunables set by its owner, not by the install: `kern.ipc.nmbclusters` 1000000, `kern.ipc.nmbjumbop` 524288, `net.isr.maxthreads` 4, `net.isr.dispatch` direct, `net.inet.ip.intr_queue_maxlen` 3096.
 
 ## Summary by build
 

@@ -145,52 +145,13 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.ft_delay_ms` | 3500 | `100` | hold before a hand-over starts (0: none; the tests used 100) |
 | `hw.xgs_octep.ft_pf_sloppy` | 0 | `1` | mark pf's states of the offloaded connection sloppy; set to 1 with flow offload (see Flow offload and pf) |
 | `hw.xgs_octep.bridge_fwd` | 1 | no | ports that are members of a bridge: 1 open them to the bridge's clients (layer-2 mode), 0 leave them closed (only the first port then carries clients), 2 and 3 other modes for testing |
-| `net.isr.maxthreads` | 4 | `-1` | pfSense: one network dispatch thread per CPU |
-| `net.isr.defaultqlimit` | 256 | `2048` | pfSense: length of each network dispatch queue |
-| `net.inet.tcp.soreceive_stream` | 0 | `1` | pfSense: stream receive path for TCP sockets on the firewall |
-| `net.inet.tcp.syncache.bucketlimit` | | `100` | pfSense: entries per bucket of the TCP SYN cache |
 | `hw.amdiommu.enable` | 0 | no | AMD IOMMU driver (P1). Do not enable yet: with it on, the test box lost its SATA disk at boot (see CHANGELOG Task 11) |
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
 
-**Performance settings:** the four `net.` lines above are pfSense settings, not driver settings. They were in use for all the tests in this repository and are set by the install for the highest performance under multi-user, multi-stream load. The install asks, tuned (recommended) or no-tune; with no-tune they are left out. A line that is already in the file is not changed. The install also sets the System Tunables listed under Recommended pfSense tunables below.
-
 Boot holds until the `octepN` interfaces exist (up to 300 s), so pfSense does
 not stop at the "assign interfaces" prompt. If it still does, go on after the
 NPU is ready (1 to 3 minutes).
-
-### Recommended pfSense tunables (used during high-load testing)
-
-These settings are recommended for best performance. They were in use for the flow offload results in this repository, the high-load runs with up to 32 parallel streams among them, on an appliance with no IDS running. The driver works without them. The install asks each time at a terminal, **1) tuned** or **2) no-tune**; Enter keeps the last answer (tuned the first time). `install.sh --tuned` and `install.sh --no-tune` give the answer without the question. The Updates page has the same two choices as buttons, **Tuned (recommended)** and **No-tune**, and shows which one is in force; a button runs the install with that choice at once, and an update from the page keeps it. Tuned sets them all: the System Tunables in the pfSense configuration and the four boot lines in `/boot/loader.conf.local`. One that is already set is kept. No-tune leaves them all out and takes the tuned values out again: any of the System Tunables and of the four boot lines below that has the value listed is removed, whoever set it, and one you gave another value stays. pfSense's own values then apply after a reboot, and the uninstall takes out the System Tunables it added (the four boot lines stay in `/boot/loader.conf.local`; delete them by hand if you do not want them). They act on traffic the host handles, which is a connection's first second or two before it is handed to the NPU, and any connection that is not offloaded.
-
-**Back up the pfSense configuration before every install and every update** (Diagnostics > Backup & Restore). An install or an update sets these settings again when one is missing. **If you do not want them,** restore your backup after the install or update (Diagnostics > Backup & Restore > Restore), or install with `install.sh --no-tune`, or change them afterwards. The System Tunables are edited or deleted one by one under System > Advanced > System Tunables (the ones the install added carry the description "XGS performance"); the boot lines are edited or deleted in `/boot/loader.conf.local` and take effect at the next boot. The install saves a copy of `/boot/loader.conf.local` before it adds lines, and pfSense keeps the earlier configuration under Diagnostics > Backup & Restore > Config History.
-
-System Tunables (shown under System > Advanced > System Tunables, with the description "XGS performance"):
-
-| Tunable | Default | Used |
-|---|---|---|
-| `hw.intr_storm_threshold` | 0 | 1500 |
-| `net.inet.ip.intr_queue_maxlen` | 1000 | 3096 |
-| `kern.ipc.maxsockbuf` | 4262144 | 1100231784 |
-| `kern.ipc.soacceptqueue` | 128 | 1408 |
-| `net.inet.tcp.sendbuf_max` | 8388608 | 16777216 |
-| `net.inet.tcp.recvbuf_max` | 8388608 | 16777216 |
-| `net.inet.tcp.sendspace` | 65228 | 2097152 |
-| `net.inet.tcp.recvspace` | 65228 | 4194304 |
-| `net.inet.udp.recvspace` | 42080 | 12848576 |
-| `kern.random.fortuna.minpoolsize` | 64 | 192 |
-| `kern.random.harvest.mask` | 351 | 292 |
-
-Set at boot, written to `/boot/loader.conf.local` by `install.sh` (left out with no-tune):
-
-| Tunable | Default | Used |
-|---|---|---|
-| `net.isr.maxthreads` | 4 | -1 (one per CPU) |
-| `net.isr.defaultqlimit` | 256 | 2048 |
-| `net.inet.tcp.soreceive_stream` | 0 | 1 |
-| `net.inet.tcp.syncache.bucketlimit` | | 100 |
-
-The socket buffer sizes act on connections that end on the firewall itself, not on traffic passing through it; they are large, and every TCP socket on the firewall starts with them, so a firewall that also runs a proxy or many services may prefer `--no-tune` and its own values. Which of these settings matter for the results, and by how much, has not been measured one by one.
 
 ### Recovery
 
@@ -342,24 +303,6 @@ This installs `xgs_octep.ko` into `/boot/modules`, loads it, adds the loader
 tunables below to `/boot/loader.conf.local`, installs the `rc.d` hook, and
 copies the status page, the Updates page and the LAN bridge page.
 
-Back up the pfSense configuration first (Diagnostics > Backup & Restore). The
-install asks one question each time it is run at a terminal:
-
-    pfSense performance settings (boot loader lines and System Tunables; see README):
-      1) tuned    RECOMMENDED: best performance, as used for the high-load tests
-      2) no-tune  pfSense's own settings; takes the tuned values out again (reboot afterwards)
-      To get settings of your own back afterwards, restore your pfSense configuration backup.
-    Choose 1 or 2 (Enter = 1, tuned, recommended):
-
-**1, tuned, is the recommended choice** and what Enter gives the first time;
-after that Enter keeps your last answer. The Updates page has the same two
-choices as buttons. To answer without the question:
-
-    /bin/sh ./install.sh --tuned
-    /bin/sh ./install.sh --no-tune
-
-What tuned sets is listed under [Recommended pfSense tunables](#recommended-pfsense-tunables-used-during-high-load-testing).
-
 Update an installed module (upload the new file first, then):
 
     /sbin/sha256 driver/prebuilt/xgs_octep.ko
@@ -372,8 +315,6 @@ is expected when updating, since the old module is still loaded. Reboot to run
 the new one. The NPU can take 1 to 3 minutes after boot to answer.
 
 ### Updating an existing install
-
-Back up the pfSense configuration first (Diagnostics > Backup & Restore). An update reruns the install, which sets the recommended pfSense tunables again; restore your backup afterwards if you keep your own values.
 
 The project folder on the firewall has to be a `git clone` (see Installation). As root, in that folder, one of:
 

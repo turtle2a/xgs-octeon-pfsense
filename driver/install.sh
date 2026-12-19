@@ -7,18 +7,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(dirname "${HERE}")
 # --boot     also write the boot settings to /boot/loader.conf.local, flow offload settings included
 # --no-flow  with --boot: leave the flow offload settings out (see README, Flow offload and pf)
-# --no-tune  with --boot: leave the four pfSense performance settings out (see README, Loader tunables)
 BOOT=0
 FLOW=1
-TUNE=1
 for a in "$@"; do
 	case "$a" in
 	--boot) BOOT=1 ;;
 	--flow) FLOW=1 ;;
 	--no-flow) FLOW=0 ;;
-	--tuned) TUNE=1 ;;
-	--no-tune) TUNE=0 ;;
-	*) echo "usage: install.sh [--boot] [--no-flow] [--tuned | --no-tune]" >&2; exit 2 ;;
+	*) echo "usage: install.sh [--boot] [--no-flow]" >&2; exit 2 ;;
 	esac
 done
 
@@ -101,38 +97,6 @@ if [ "${BOOT}" -eq 1 ]; then
 		echo "flow offload: $(grep '^hw.xgs_octep.ft=' "${LC}") in ${LC} (to turn it off: set it to \"0\" and reboot)"
 	elif ! grep -q '^hw.xgs_octep.ft=' "${LC}"; then
 		echo "flow offload settings left out (--no-flow)"
-	fi
-	if [ "${TUNE}" -eq 1 ]; then
-		# pfSense settings the results were taken with; for the host path under many connections.
-		# A line that is already there is left as it is.
-		ADDED=0
-		for kv in 'net.isr.maxthreads="-1"' 'net.isr.defaultqlimit="2048"' 'net.inet.tcp.soreceive_stream="1"' 'net.inet.tcp.syncache.bucketlimit="100"'; do
-			if ! grep -q "^${kv%%=*}=" "${LC}"; then
-				[ "${ADDED}" -eq 1 ] || cp -p "${LC}" "${LC}.xgs-tune-$(date +%Y%m%d-%H%M%S)"
-				echo "${kv}" >> "${LC}"
-				ADDED=1
-			fi
-		done
-		if [ "${ADDED}" -eq 1 ]; then
-			echo "performance settings added to ${LC}; they take effect at the next boot (--no-tune leaves them out)"
-		fi
-	else
-		# no-tune also takes out the boot lines a tuned install wrote: same name and same value
-		REMOVED=0
-		for kv in 'net.isr.maxthreads="-1"' 'net.isr.defaultqlimit="2048"' 'net.inet.tcp.soreceive_stream="1"' 'net.inet.tcp.syncache.bucketlimit="100"'; do
-			if grep -q -x -F "${kv}" "${LC}"; then
-				[ "${REMOVED}" -eq 1 ] || cp -p "${LC}" "${LC}.xgs-tune-$(date +%Y%m%d-%H%M%S)"
-				grep -v -x -F "${kv}" "${LC}" > "${LC}.xgs-tmp" || true
-				cat "${LC}.xgs-tmp" > "${LC}"
-				rm -f "${LC}.xgs-tmp"
-				REMOVED=1
-			fi
-		done
-		if [ "${REMOVED}" -eq 1 ]; then
-			echo "performance settings (no-tune): the install's boot lines removed from ${LC}; pfSense's own values apply from the next boot"
-		else
-			echo "performance settings left out (no-tune)"
-		fi
 	fi
 fi
 
