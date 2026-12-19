@@ -9,8 +9,8 @@ TOP=$(cd "$(dirname "$0")" && pwd)
 # install.sh --no-flow  the same, without the flow offload settings in /boot/loader.conf.local
 # install.sh --tuned    set the pfSense performance settings (boot lines and System Tunables), no question
 # install.sh --no-tune  leave them out, no question
-# With neither, the install asks once at a terminal and uses the same answer from then on, so an
-# update does not ask again; where nobody can answer (the Updates page) it is tuned.
+# With neither, the install asks at a terminal every time; Enter keeps the last answer (tuned the
+# first time). Where nobody can answer (the Updates page) it uses the last answer, or tuned.
 FLOW=
 TUNE=
 PICK=
@@ -25,17 +25,24 @@ for a in "$@"; do
 	esac
 done
 SAVE=1
-if [ -z "${PICK}" ] && [ -f "${CHOICE}" ]; then
-	case "$(cat "${CHOICE}")" in tuned) PICK=tuned ;; no-tune) PICK=no-tune ;; esac
+LAST=
+if [ -f "${CHOICE}" ]; then
+	case "$(cat "${CHOICE}")" in tuned) LAST=tuned ;; no-tune) LAST=no-tune ;; esac
 fi
 if [ -z "${PICK}" ]; then
 	if [ -t 0 ]; then
 		echo "pfSense performance settings (boot loader lines and System Tunables; see README):"
 		echo "  1) tuned    RECOMMENDED: best performance, as used for the high-load tests"
 		echo "  2) no-tune  pfSense's own settings; takes out what a tuned install added, keeps what you set by hand"
-		printf "Choose 1 or 2 (Enter = 1, tuned, recommended): "
+		if [ "${LAST}" = no-tune ]; then
+			printf "Choose 1 or 2 (1 is recommended; Enter = 2, no-tune, your last answer): "
+		else
+			printf "Choose 1 or 2 (Enter = 1, tuned, recommended): "
+		fi
 		read ans || ans=
-		case "${ans}" in 2) PICK=no-tune ;; *) PICK=tuned ;; esac
+		case "${ans}" in 1) PICK=tuned ;; 2) PICK=no-tune ;; *) PICK=${LAST:-tuned} ;; esac
+	elif [ -n "${LAST}" ]; then
+		PICK=${LAST}
 	else
 		PICK=tuned
 		SAVE=0

@@ -153,7 +153,7 @@ serial text, so the test box uses the serial console only.
 
 **IOMMU recommendation:** leave `hw.amdiommu.enable` unset. The BIOS IOMMU setting (Advanced > NB Configuration > IOMMU on the XGS 2300) stays Enabled; the OS driver stays off. Setting the tunable to 1 made the test box lose its SATA disk at boot. This does not fix P1 (the NPU can still DMA anywhere in host RAM, as it already could); it only avoids that boot failure until the IOMMU is made to work with the NPU. If the box stops at `mountroot>`, power-cycle and either set `hw.amdiommu.enable="0"` at the loader prompt or remove the loader line.
 
-**Performance settings:** the four `net.` lines above are pfSense settings, not driver settings. They were in use for all the tests in this repository and are set by the install for the highest performance under multi-user, multi-stream load. The install asks once, tuned (recommended) or no-tune; with no-tune they are left out. A line that is already in the file is not changed. The install also sets the System Tunables listed under Recommended pfSense tunables below.
+**Performance settings:** the four `net.` lines above are pfSense settings, not driver settings. They were in use for all the tests in this repository and are set by the install for the highest performance under multi-user, multi-stream load. The install asks, tuned (recommended) or no-tune; with no-tune they are left out. A line that is already in the file is not changed. The install also sets the System Tunables listed under Recommended pfSense tunables below.
 
 Boot holds until the `octepN` interfaces exist (up to 300 s), so pfSense does
 not stop at the "assign interfaces" prompt. If it still does, go on after the
@@ -161,7 +161,7 @@ NPU is ready (1 to 3 minutes).
 
 ### Recommended pfSense tunables (used during high-load testing)
 
-These settings are recommended for best performance. They were in use for the flow offload results in this repository, the high-load runs with up to 32 parallel streams among them, on an appliance with no IDS running. The driver works without them. The install asks once, **1) tuned** or **2) no-tune**, and uses the same answer from then on, so an update does not ask again; `install.sh --tuned` and `install.sh --no-tune` give the answer without the question and change it later. From the Updates page, where nobody can answer, a first install is tuned. Tuned sets them all: the System Tunables in the pfSense configuration and the four boot lines in `/boot/loader.conf.local`. One that is already set is kept. No-tune leaves them all out and takes out what an earlier tuned install added (the System Tunables with the description "XGS performance", and the four boot lines when they still have the install's values); settings you made by hand stay, and the uninstall takes out the System Tunables it added (the four boot lines stay in `/boot/loader.conf.local`; delete them by hand if you do not want them). They act on traffic the host handles, which is a connection's first second or two before it is handed to the NPU, and any connection that is not offloaded.
+These settings are recommended for best performance. They were in use for the flow offload results in this repository, the high-load runs with up to 32 parallel streams among them, on an appliance with no IDS running. The driver works without them. The install asks each time at a terminal, **1) tuned** or **2) no-tune**; Enter keeps the last answer (tuned the first time). `install.sh --tuned` and `install.sh --no-tune` give the answer without the question. From the Updates page, where nobody can answer, the last answer is used, or tuned if there is none. Tuned sets them all: the System Tunables in the pfSense configuration and the four boot lines in `/boot/loader.conf.local`. One that is already set is kept. No-tune leaves them all out and takes out what an earlier tuned install added (the System Tunables with the description "XGS performance", and the four boot lines when they still have the install's values); settings you made by hand stay, and the uninstall takes out the System Tunables it added (the four boot lines stay in `/boot/loader.conf.local`; delete them by hand if you do not want them). They act on traffic the host handles, which is a connection's first second or two before it is handed to the NPU, and any connection that is not offloaded.
 
 **Back up the pfSense configuration before every install and every update** (Diagnostics > Backup & Restore). An install or an update sets these settings again when one is missing. **If you do not want them,** restore your backup after the install or update (Diagnostics > Backup & Restore > Restore), or install with `install.sh --no-tune`, or change them afterwards. The System Tunables are edited or deleted one by one under System > Advanced > System Tunables (the ones the install added carry the description "XGS performance"); the boot lines are edited or deleted in `/boot/loader.conf.local` and take effect at the next boot. The install saves a copy of `/boot/loader.conf.local` before it adds lines, and pfSense keeps the earlier configuration under Diagnostics > Backup & Restore > Config History.
 
@@ -343,16 +343,17 @@ tunables below to `/boot/loader.conf.local`, installs the `rc.d` hook, and
 copies the status page, the Updates page and the LAN bridge page.
 
 Back up the pfSense configuration first (Diagnostics > Backup & Restore). The
-first install asks one question:
+install asks one question each time it is run at a terminal:
 
     pfSense performance settings (boot loader lines and System Tunables; see README):
       1) tuned    RECOMMENDED: best performance, as used for the high-load tests
       2) no-tune  pfSense's own settings; takes out what a tuned install added, keeps what you set by hand
     Choose 1 or 2 (Enter = 1, tuned, recommended):
 
-**1, tuned, is the recommended choice** and what Enter gives. The answer is kept,
-so later installs and updates do not ask again. To answer without the question,
-or to change the answer later:
+**1, tuned, is the recommended choice** and what Enter gives the first time;
+after that Enter keeps your last answer. An update from the Updates page cannot
+ask, and uses your last answer (tuned if there is none). To answer without the
+question:
 
     /bin/sh ./install.sh --tuned
     /bin/sh ./install.sh --no-tune
