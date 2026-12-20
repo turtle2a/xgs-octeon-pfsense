@@ -140,6 +140,8 @@ serial text, so the test box uses the serial console only.
 | `hw.xgs_octep.ft_auto_pf_pair` | 1 | no | a connection through NAT is handed over only when pf's state joins its two directions |
 | `hw.xgs_octep.ft_close_release` | 1 | no | free a slot when its connection closes |
 | `hw.xgs_octep.ft_auto_nonat` | 0 | no | also hand over connections without NAT (not yet tested) |
+| `hw.xgs_octep.ft_tcp_win` | 1 | no | send each connection's TCP window scales, as pf recorded them, to the NPU with the hand-over. `0` sends none; `2` also sends window numbers and is experimental (measured worse) |
+| `hw.xgs_octep.ft_auto_handshake` | 0 | no | experimental: hand a new connection over as soon as pf shows it established. Not measured better; leave off |
 | `hw.xgs_octep.ft_stage_ms` | 100 | no | gap between attaching the data direction of a flow and the other direction (0: both at once) |
 | `hw.xgs_octep.ft_revive` | 1 | no | put a connection the NPU hands back at cut-in back in place |
 | `hw.xgs_octep.ft_delay_ms` | 3500 | `100` | hold before a hand-over starts (0: none; the tests used 100) |

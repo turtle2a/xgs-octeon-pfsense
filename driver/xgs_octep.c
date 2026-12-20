@@ -42,6 +42,7 @@
 #include <net/ethernet.h>
 #include <net/vnet.h>
 #include <netinet/in.h>
+#include <netinet/tcp_fsm.h>
 #include <sys/bus.h>
 
 #include <machine/bus.h>
@@ -255,6 +256,10 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_FT_STATE_ACTIVE	2
 #define	XO_FT_STATE_GIVEN_BACK	0x80500001U
 #define	XO_FT_GB_HOLD_SEEN_DEF	8
+#define	XO_FT_HS_YOUNG_MS	3000
+#define	XO_FT_HS_KICK_FRAMES	4
+#define	XO_FT_HS_RESERVE	8
+#define	XO_FT_HS_TRIES		25
 #define	XO_FT_NHOP_LEN		32
 #define	XO_FT_MFLOW_LEN		32
 #define	XO_FT_FLOW_LEN		180
@@ -262,6 +267,13 @@ static const char *const xo_facility_names[XO_FACILITY_SLOTS] = {
 #define	XO_FT_FLOW_OFF_MFLOW_O	116
 #define	XO_FT_FLOW_OFF_MFLOW_R	148
 #define	XO_FT_FLOW_OFF_NAT	84
+/* the connection's TCP block, as struct usfp_tcp_info in the vendor's conn_table.h */
+#define	XO_FT_FLOW_OFF_TCP	24
+#define	XO_FT_TCP_LEN		60
+#define	XO_FT_TCP_OFF_BITS	56
+#define	XO_FT_TCP_CHK_ON	0x00000001U
+#define	XO_FT_TCP_LIBERAL	0x00000006U
+#define	XO_FT_TCP_TO_HOST	0x00000008U
 #define	XO_RPC_PLAT_CONN_OFF	204
 #define	XO_RPC_PLAT_NHOP_OFF	208
 #define	XO_SYS_CNT_COUNT	128
@@ -398,6 +410,21 @@ SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_nonat, CTLFLAG_RWTUN, &xo_ft_auto_no
 static int xo_ft_auto_pf_pair = 1;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_pf_pair, CTLFLAG_RWTUN, &xo_ft_auto_pf_pair, 0,
     "auto mode hands over a NAT pair only when pf's state joins its two directions (0 off, default 1)");
+/*
+ * A cut-in in the middle of a stream puts frames still queued on the host path behind the ones
+ * the NPU forwards, and the sender repeats them. A connection whose SYN was seen is handed over
+ * as soon as pf shows it established, before its data starts.
+ */
+static int xo_ft_auto_hs = 0;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_handshake, CTLFLAG_RWTUN, &xo_ft_auto_hs, 0,
+    "auto mode hands a new TCP connection over at its handshake, once pf shows it established (0 off, default 0)");
+/*
+ * The vendor's host sends the fast path each connection's window scales and conntrack's window
+ * numbers. pf holds the same numbers under other names.
+ */
+static int xo_ft_tcp_win = 1;
+SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_tcp_win, CTLFLAG_RWTUN, &xo_ft_tcp_win, 0,
+    "send pf's TCP state with a connection: 0 nothing, 1 window scales (default), 2 scales and window numbers with the sequence check (experimental, measured worse)");
 static int xo_ft_auto_dport = 0;
 SYSCTL_INT(_hw_xgs_octep, OID_AUTO, ft_auto_dport, CTLFLAG_RWTUN, &xo_ft_auto_dport, 0,
     "when set (>0), auto mode considers only TCP pairs whose destination port matches this value (0 = any)");
@@ -489,6 +516,7 @@ struct xo_ft_slot {
 	int		last_seen;
 	int		tuple_since;
 	bool		fin;
+	bool		syn;
 	uint8_t		proto;
 	uint8_t		src[4];
 	uint8_t		dst[4];
@@ -653,6 +681,11 @@ struct xo_softc {
 	uint32_t		ft_pair_refused;
 	uint32_t		ft_closed;
 	uint32_t		ft_reident;
+	uint32_t		ft_hs_added;
+	uint32_t		ft_tcp_sent;
+	int			ft_auto_scan_ticks;
+	int			ft_hs_tries;
+	volatile u_int		ft_hs_kick;
 	uint32_t		ft_last_slot;
 	uint32_t		ft_last_conn;
 	int			ft_last_err;
@@ -2238,8 +2271,10 @@ xo_flow_tuple(const uint8_t *f, uint32_t len, struct xo_ft_slot *t)
 		t->dport = be16dec(f + l4 + 2);
 	}
 	/* FIN or RST: the connection is closing */
-	if (t->proto == 6 && len >= l4 + 14 && ip_len >= ihl + 14)
+	if (t->proto == 6 && len >= l4 + 14 && ip_len >= ihl + 14) {
 		t->fin = (f[l4 + 13] & 0x05) != 0;
+		t->syn = (f[l4 + 13] & 0x02) != 0;
+	}
 	return (true);
 }
 
@@ -2248,7 +2283,7 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 {
 	struct xo_ft_slot t, *e = NULL, *oldest = NULL;
 	uint32_t sig, meta, ident, i, avail, rev;
-	bool flow_valid;
+	bool flow_valid, kick = false;
 
 	sig = le32dec(buf + XO_RXH_AT_META);
 	meta = le32dec(buf + XO_RXH_AT_META + 4);
@@ -2313,14 +2348,24 @@ xo_flow_note(struct xo_softc *sc, const uint8_t *buf, uint16_t tag, uint32_t fra
 		e->frames = 0;
 		e->bytes = 0;
 		e->fin = false;
+		e->syn = false;
 	}
 	if (t.fin)
 		e->fin = true;
+	if (t.syn)
+		e->syn = true;
 	e->frames++;
 	e->bytes += frame_len;
 	e->seq = ++sc->flow_seq;
 	e->last_seen = ticks;
+	/* the first frames after a SYN: the handshake is ending, look at the pair now */
+	kick = e->syn && !t.syn && !e->fin && e->frames <= XO_FT_HS_KICK_FRAMES;
 	mtx_unlock(&sc->flow_lock);
+	if (kick && xo_ft_auto != 0 && xo_ft_auto_hs != 0 && !sc->stopping &&
+	    atomic_cmpset_int(&sc->ft_hs_kick, 0, 1)) {
+		sc->ft_hs_tries = XO_FT_HS_TRIES;
+		taskqueue_enqueue_timeout(sc->tq, &sc->autoft, imax(hz / 500, 1));
+	}
 }
 
 static void
@@ -3274,6 +3319,25 @@ xo_ft_pick_thresholds(const struct xo_ft_slot *e, int *min_frames, int *warm_ms)
 }
 
 static int xo_pf_pair_ok(const struct xo_ft_slot *, const struct xo_ft_slot *);
+static int xo_pf_established(const struct xo_ft_slot *);
+static int xo_pf_tcp_fill(const struct xo_ft_slot *, uint8_t *, int);
+
+/* A flow whose SYN was seen a moment ago: a connection at its handshake. */
+static bool
+xo_ft_hs_young(const struct xo_ft_slot *e)
+{
+	return (e->syn && (ticks - e->tuple_since) * 1000 / hz <= XO_FT_HS_YOUNG_MS);
+}
+
+/* Has this flow passed the frame count and warm-up an ordinary cut-in asks for? */
+static bool
+xo_ft_warm(const struct xo_ft_slot *e)
+{
+	int mf, wm;
+
+	xo_ft_pick_thresholds(e, &mf, &wm);
+	return (e->frames >= (uint64_t)mf && (wm <= 0 || xo_ft_tuple_age_ms(e) >= wm));
+}
 
 /* True when a slot already carries this flow, as either direction. */
 static bool
@@ -3295,30 +3359,26 @@ static bool
 xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *reply)
 {
 	uint64_t best = 0;
-	bool found = false, ambiguous = false;
+	bool found = false, ambiguous = false, hs;
 	uint32_t i, j;
 
+	/* the last slots stay for connections found already running */
+	hs = xo_ft_auto_hs != 0 && xo_ft_used_count(sc) < XO_FT_SLOTS - XO_FT_HS_RESERVE;
 	mtx_lock(&sc->flow_lock);
 	for (i = 0; i < XO_FLOW_MAX; i++) {
 		const struct xo_ft_slot *a = &sc->flow[i];
-		int a_min_frames, a_warm_ms;
 
-		xo_ft_pick_thresholds(a, &a_min_frames, &a_warm_ms);
 		if (!a->used || !a->tuple_valid || a->proto != 6 || a->fin ||
-		    a->frames < (uint64_t)a_min_frames ||
-		    (a_warm_ms > 0 && xo_ft_tuple_age_ms(a) < a_warm_ms) ||
+		    (!xo_ft_warm(a) && !(hs && xo_ft_hs_young(a))) ||
 		    (xo_ft_auto_nat_stable_ms > 0 &&
 		    (ticks - a->tuple_since) * 1000 / hz < xo_ft_auto_nat_stable_ms) ||
 		    (ticks - a->last_seen) * 1000 / hz > XO_FT_MAX_AGE_MS)
 			continue;
 		for (j = 0; j < XO_FLOW_MAX; j++) {
 			const struct xo_ft_slot *b = &sc->flow[j];
-			int b_min_frames, b_warm_ms;
 
-			xo_ft_pick_thresholds(b, &b_min_frames, &b_warm_ms);
 			if (j == i || !b->used || !b->tuple_valid || b->proto != 6 || b->fin ||
-			    b->frames < (uint64_t)b_min_frames ||
-			    (b_warm_ms > 0 && xo_ft_tuple_age_ms(b) < b_warm_ms) ||
+			    (!xo_ft_warm(b) && !(hs && xo_ft_hs_young(b))) ||
 			    (xo_ft_auto_nat_stable_ms > 0 &&
 			    (ticks - b->tuple_since) * 1000 / hz < xo_ft_auto_nat_stable_ms) ||
 			    (ticks - b->last_seen) * 1000 / hz > XO_FT_MAX_AGE_MS ||
@@ -3354,6 +3414,9 @@ xo_ft_pick(struct xo_softc *sc, struct xo_ft_slot *orig, struct xo_ft_slot *repl
 					continue;
 				}
 			}
+			/* not warm yet: only once pf has seen the whole handshake */
+			if ((!xo_ft_warm(a) || !xo_ft_warm(b)) && xo_pf_established(a) != 1)
+				continue;
 			if (a->frames + b->frames > best) {
 				best = a->frames + b->frames;
 				*orig = *a;
@@ -3478,6 +3541,130 @@ xo_pf_mark_sloppy(const struct xo_ft_slot *t)
 }
 
 /*
+ * Fill a connection's TCP block from pf's state of the original flow: 1 filled, 0 left empty (no
+ * state, not established, or pf rewrites its sequence numbers), -2 pf cannot be asked. Each
+ * direction takes its sender's numbers: the end of what it sent (seqlo), how far it may send
+ * (seqhi), its largest window and the other side's end as its highest acknowledgement. Both
+ * liberal bits are set: the stream moves on while the entry is made.
+ */
+static int
+xo_pf_tcp_fill(const struct xo_ft_slot *t, uint8_t *out, int mode)
+{
+	static const u_int dirs[2] = { PF_IN, PF_OUT };
+	struct pf_state_key_cmp key;
+	const struct pf_state_peer *p[2];
+	struct pf_kstate *s = NULL;
+	caddr_t sym = NULL;
+	uint32_t bits;
+	uint8_t sc[2] = { 0, 0 };
+	int d, order, k, si, ok = 0;
+	bool opener = false;
+
+	if (osreldate != __FreeBSD_version)
+		return (-2);
+	if (xo_pf_find == NULL) {
+		(void)linker_file_foreach(xo_pf_in_file, &sym);
+		if (sym == NULL)
+			return (-2);
+		xo_pf_find = (xo_pf_find_t *)sym;
+	}
+	CURVNET_SET(vnet0);
+	for (d = 0; d < 2 && s == NULL; d++) {
+		for (order = 0; order < 2 && s == NULL; order++) {
+			bzero(&key, sizeof(key));
+			key.af = AF_INET;
+			key.proto = IPPROTO_TCP;
+			memcpy(&key.addr[order].v4, t->src, 4);
+			memcpy(&key.addr[1 - order].v4, t->dst, 4);
+			key.port[order] = htons(t->sport);
+			key.port[1 - order] = htons(t->dport);
+			s = xo_pf_find(&key, dirs[d], NULL);
+		}
+	}
+	if (s != NULL) {
+		/* the opener's address sits first in an inbound state's keys, second in an outbound one's */
+		si = s->direction == PF_IN ? 0 : 1;
+		for (k = 0; k < 2; k++) {
+			const struct pf_state_key *sk = s->key[k];
+
+			if (sk != NULL && sk->af == AF_INET &&
+			    memcmp(&sk->addr[si].v4, t->src, 4) == 0 &&
+			    sk->port[si] == htons(t->sport))
+				opener = true;
+		}
+		p[0] = opener ? &s->src : &s->dst;
+		p[1] = opener ? &s->dst : &s->src;
+		if (s->src.state == TCPS_ESTABLISHED && s->dst.state == TCPS_ESTABLISHED &&
+		    s->src.seqdiff == 0 && s->dst.seqdiff == 0) {
+			/* pf scales a window only when both ends offered the option */
+			if ((p[0]->wscale & PF_WSCALE_FLAG) != 0 &&
+			    (p[1]->wscale & PF_WSCALE_FLAG) != 0) {
+				sc[0] = p[0]->wscale & PF_WSCALE_MASK;
+				sc[1] = p[1]->wscale & PF_WSCALE_MASK;
+			}
+			bits = XO_FT_TCP_TO_HOST | (uint32_t)sc[1] << 16 | (uint32_t)sc[0] << 24;
+			if (mode >= 2) {
+				for (k = 0; k < 2; k++) {
+					le32enc(out + k * 16, p[k]->seqlo);
+					le32enc(out + k * 16 + 4, p[k]->seqhi);
+					le32enc(out + k * 16 + 8,
+					    imax((uint32_t)p[k]->max_win << sc[k], 1));
+					le32enc(out + k * 16 + 12, p[1 - k]->seqlo);
+				}
+				bits |= XO_FT_TCP_CHK_ON | XO_FT_TCP_LIBERAL;
+			}
+			le32enc(out + XO_FT_TCP_OFF_BITS, bits);
+			ok = 1;
+		}
+		PF_STATE_UNLOCK(s);
+	}
+	CURVNET_RESTORE();
+	return (ok);
+}
+
+/*
+ * Ask pf whether the connection this flow belongs to is established at both ends: 1 yes, 0 not
+ * yet or closing, -1 pf has no state for it, -2 pf cannot be asked.
+ */
+static int
+xo_pf_established(const struct xo_ft_slot *t)
+{
+	static const u_int dirs[2] = { PF_IN, PF_OUT };
+	struct pf_state_key_cmp key;
+	struct pf_kstate *s;
+	caddr_t sym = NULL;
+	int d, order, ok = -1;
+
+	if (osreldate != __FreeBSD_version)
+		return (-2);
+	if (xo_pf_find == NULL) {
+		(void)linker_file_foreach(xo_pf_in_file, &sym);
+		if (sym == NULL)
+			return (-2);
+		xo_pf_find = (xo_pf_find_t *)sym;
+	}
+	CURVNET_SET(vnet0);
+	for (d = 0; d < 2 && ok == -1; d++) {
+		for (order = 0; order < 2 && ok == -1; order++) {
+			bzero(&key, sizeof(key));
+			key.af = AF_INET;
+			key.proto = IPPROTO_TCP;
+			memcpy(&key.addr[order].v4, t->src, 4);
+			memcpy(&key.addr[1 - order].v4, t->dst, 4);
+			key.port[order] = htons(t->sport);
+			key.port[1 - order] = htons(t->dport);
+			s = xo_pf_find(&key, dirs[d], NULL);
+			if (s == NULL)
+				continue;
+			ok = s->src.state == TCPS_ESTABLISHED && s->dst.state == TCPS_ESTABLISHED;
+			PF_STATE_UNLOCK(s);
+		}
+	}
+	CURVNET_RESTORE();
+	return (ok);
+}
+
+/*
  * Ask pf whether the reply flow is the translated side of the original: 1 yes, 0 pf joins it to
  * another connection, -1 pf has no state for it, -2 pf cannot be asked (absent, or a kernel other
  * than the one this was built against).
@@ -3544,7 +3731,7 @@ xo_ft_add(struct xo_softc *sc, uint32_t slot)
 	int age_a_ms, age_b_ms;
 	int err, ia, ib, first;
 	const char *step = "none";
-	bool snat, dnat, pending = false, stage_young = false;
+	bool snat, dnat, pending = false, stage_young = false, hs;
 
 	sx_assert(&sc->lock, SA_XLOCKED);
 	if (slot >= XO_FT_SLOTS)
@@ -3589,6 +3776,9 @@ xo_ft_add(struct xo_softc *sc, uint32_t slot)
 	age_b_ms = xo_ft_tuple_age_ms(&b);
 	stage_young = xo_ft_stage_young_ms > 0 &&
 	    (age_a_ms <= xo_ft_stage_young_ms || age_b_ms <= xo_ft_stage_young_ms);
+	hs = !xo_ft_warm(&a) || !xo_ft_warm(&b);
+	if (hs)
+		stage_young = true;
 	snat = memcmp(b.dst, a.src, 4) != 0 || b.dport != a.sport;
 	dnat = memcmp(b.src, a.dst, 4) != 0 || b.sport != a.dport;
 	flags = XO_FT_CONN_REV | (XO_FT_VERDICT & 3) << 21 | 1U << 30 | (uint32_t)snat << 20 |
@@ -3596,6 +3786,9 @@ xo_ft_add(struct xo_softc *sc, uint32_t slot)
 	le32enc(fc + 4, flags);
 	first = b.bytes > a.bytes ? 1 : 0;
 	le32enc(fc + XO_FT_FLOW_OFF_VALID, (xo_ft_stage_ms > 0 && !stage_young) ? 1U << first : 3);
+	if (xo_ft_tcp_win != 0 &&
+	    xo_pf_tcp_fill(&a, fc + XO_FT_FLOW_OFF_TCP, xo_ft_tcp_win) == 1)
+		sc->ft_tcp_sent++;
 	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_O, a.id, a.rev, 0, conn, XO_FT_NHOP_AT(slot, 0),
 	    false);
 	xo_ft_mflow(fc + XO_FT_FLOW_OFF_MFLOW_R, b.id, b.rev, 1, conn,
@@ -3648,9 +3841,19 @@ xo_ft_add(struct xo_softc *sc, uint32_t slot)
 	sc->ft_used[slot] = true;
 	sc->ft_programmed++;
 	memcpy(sc->ft_fc[slot], fc, sizeof(sc->ft_fc[slot]));
+	/* a later revive must not send numbers the stream has left behind */
+	memset(sc->ft_fc[slot] + XO_FT_FLOW_OFF_TCP, 0, XO_FT_TCP_OFF_BITS);
+	le32enc(sc->ft_fc[slot] + XO_FT_FLOW_OFF_TCP + XO_FT_TCP_OFF_BITS,
+	    le32dec(fc + XO_FT_FLOW_OFF_TCP + XO_FT_TCP_OFF_BITS) &
+	    ~(XO_FT_TCP_CHK_ON | XO_FT_TCP_LIBERAL));
 	sc->ft_add_ticks[slot] = ticks;
 	sc->ft_rv_wait[slot] = 0;
 	sc->ft_rv_seen[slot] = 0;
+	if (hs) {
+		sc->ft_hs_added++;
+		device_printf(sc->dev, "ft: slot %u handed over at the handshake (frames %ju/%ju)\n",
+		    slot, (uintmax_t)a.frames, (uintmax_t)b.frames);
+	}
 	if (xo_ft_pf_sloppy != 0) {
 		int na = xo_pf_mark_sloppy(&a), nb = xo_pf_mark_sloppy(&b);
 
@@ -3770,7 +3973,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	sbuf_printf(&sb, "conn_used=%u conn_total=%u nhop_used=%u nhop_total=%u programmed=%u failed=%u "
 	    "fail_nhop0=%u fail_nhop1=%u fail_flow_create=%u fail_verify=%u fail_other=%u "
 	    "last_fail_step=%s last_fail_slot=%u last_fail_conn=%u last_fail_err=%d "
-	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u replaced=%u "
+	    "reclaimed=%u rearmed=0 revived=%u auto_added=%u auto_released=%u auto_failed=%u pair_refused=%u closed=%u replaced=%u handshake=%u tcp_sent=%u "
 	    "ft=%d ft_auto=%d offload=%d fw_cfg=%#06x fw_cfg_source=last_sent",
 	    used, sc->plat_known ? sc->plat_conn : 0, used * 2,
 	    sc->plat_known ? sc->plat_nhop : 0, sc->ft_programmed, sc->ft_failed,
@@ -3778,7 +3981,7 @@ xo_sysctl_alloc(SYSCTL_HANDLER_ARGS)
 	    sc->ft_fail_other, sc->ft_last_step, sc->ft_last_slot, sc->ft_last_conn, sc->ft_last_err,
 	    sc->ft_reclaimed,
 	    sc->ft_revived, sc->ft_auto_added, sc->ft_auto_released, sc->ft_auto_failed,
-	    sc->ft_pair_refused, sc->ft_closed, sc->ft_reident, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
+	    sc->ft_pair_refused, sc->ft_closed, sc->ft_reident, sc->ft_hs_added, sc->ft_tcp_sent, xo_ft, xo_ft_auto, sc->offload_on, sc->fw_cfg);
 	}
 	error = sbuf_finish(&sb);
 	sbuf_delete(&sb);
@@ -4024,6 +4227,24 @@ xo_ft_slot_same_conn(struct xo_softc *sc, const struct xo_ft_slot *a)
 	return (-1);
 }
 
+/* Is a connection at its handshake still on the host path? pf may not have seen its last ACK yet. */
+static bool
+xo_ft_hs_waiting(struct xo_softc *sc)
+{
+	bool waiting = false;
+	uint32_t i;
+
+	mtx_lock(&sc->flow_lock);
+	for (i = 0; i < XO_FLOW_MAX && !waiting; i++) {
+		const struct xo_ft_slot *e = &sc->flow[i];
+
+		waiting = e->used && e->tuple_valid && e->proto == 6 && !e->fin &&
+		    xo_ft_hs_young(e) && !xo_ft_warm(e) && !xo_ft_flow_in_use(sc, e);
+	}
+	mtx_unlock(&sc->flow_lock);
+	return (waiting);
+}
+
 static void
 xo_ft_auto_task(void *arg, int pending __unused)
 {
@@ -4033,14 +4254,21 @@ xo_ft_auto_task(void *arg, int pending __unused)
 	uint32_t slot;
 	uint32_t flags;
 	int err, next, victim, victim_age;
-	bool released = false;
+	bool released = false, kicked;
 
 	if (sc->stopping)
 		return;
+	/* run early for a handshake: only fill free slots, the checks keep their own period */
 	next = imax(xo_ft_auto_ms * hz / 1000, 1);
+	kicked = atomic_readandclear_int(&sc->ft_hs_kick) != 0 &&
+	    (u_int)(ticks - sc->ft_auto_scan_ticks) < (u_int)next;
+	if (kicked)
+		next = imax(next - (ticks - sc->ft_auto_scan_ticks), 1);
+	else
+		sc->ft_auto_scan_ticks = ticks;
 	sx_xlock(&sc->lock);
 	if (sc->rpc_ready && sc->offload_on && xo_ft != 0 && xo_ft_auto != 0) {
-		for (slot = 0; slot < XO_FT_SLOTS; slot++) {
+		for (slot = 0; slot < XO_FT_SLOTS && !kicked; slot++) {
 			if (!sc->ft_used[slot])
 				continue;
 			released = false;
@@ -4118,8 +4346,14 @@ xo_ft_auto_task(void *arg, int pending __unused)
 				break;
 			}
 		}
+		if (xo_ft_auto_hs != 0 && sc->ft_hs_tries > 0 && xo_ft_hs_waiting(sc)) {
+			sc->ft_hs_tries--;
+			atomic_store_int(&sc->ft_hs_kick, 1);
+		}
 	}
 	sx_xunlock(&sc->lock);
+	if (sc->ft_hs_kick != 0)
+		next = imin(next, imax(hz / 500, 1));
 	if (!sc->stopping && xo_ft_auto_ms > 0)
 		taskqueue_enqueue_timeout(sc->tq, &sc->autoft, next);
 }

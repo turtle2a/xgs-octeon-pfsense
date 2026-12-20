@@ -6,6 +6,12 @@ Newest entries first. Release-level changes only; development detail lives elsew
 
 ## After 1.03-alpha (not yet a release)
 
+### 20/12/26
+
+- The driver now sends each connection's TCP window scales to the NPU with the hand-over (`hw.xgs_octep.ft_tcp_win`, on by default). Single-stream tests on two clients: on one the hand-over had no retransmits in its first second (2 in the run, against 3 to 12 without); on the other the average speed rose (927 against 886 Mbit/s) with one hand-back fewer, but the hand-over itself had more retransmits. A stream the NPU hands back is taken up again by the driver.
+- Two experimental settings, both off: `ft_auto_handshake` (hand over at the handshake) and `ft_tcp_win=2` (window numbers as well). Neither measured better; see the README table.
+- `dev.xgs_octep.0.alloc` also shows `handshake=` and `tcp_sent=`.
+
 ### 19/12/26
 
 - Added [Tunables_Used_For_Testing_And_High_Performance.md](Commissioning%20and%20Performance%20Results/Tunables_Used_For_Testing_And_High_Performance.md) to the results folder, with a copy in the new top folder `High Performance Tunables Used/`: the pfSense System Tunables and boot loader lines that were changed from standard on the test appliance, recommended for high performance and in use for the tests. They are set by hand; `install.sh` does not set them.
